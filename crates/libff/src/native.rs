@@ -16,8 +16,9 @@ use crate::{
         ExtractFramesResult, ExtractSubtitleFormat, ExtractSubtitleOptions, FrameRateMode,
         GifPaletteMode, ImagesToVideoOptions, OutputFormat, PreviewFrame, PreviewPair,
         ProbeOptions, ReverseOptions, SharpenMode, SilenceInterval, SilenceReport,
-        StackAudioSource, StackDirection, StackVideosOptions, SubtitleMode, TextWatermark,
-        TranscodeOptions, TrimSegmentsOptions, VideoEncoder, VideoRotation, WatermarkPosition,
+        StackAudioSource, StackDirection, StackVideosOptions, StreamPreviewOptions, SubtitleMode,
+        TextWatermark, TranscodeOptions, TrimSegmentsOptions, VideoEncoder, VideoRotation,
+        WatermarkPosition,
     },
     error::{Error, Result},
     format::{MediaChapter, MediaFormat, MediaStream, MediaStreamKind, ProbeReport, TimeBase},
@@ -595,6 +596,7 @@ impl Backend for NativeFfmpegRuntime {
         end_seconds: Option<f64>,
         options: &TranscodeOptions,
         max_dimension: u32,
+        stream_options: &StreamPreviewOptions,
         cancel: &CancellationToken,
         on_frame: &mut dyn FnMut(PreviewPair) -> bool,
     ) -> Result<()> {
@@ -610,6 +612,7 @@ impl Backend for NativeFfmpegRuntime {
             end_seconds,
             options,
             max_dimension,
+            stream_options,
             cancel,
             on_frame,
         )

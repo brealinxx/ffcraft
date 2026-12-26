@@ -8,8 +8,8 @@ use ffmpeg_next::{self as av, Rational, codec, format, frame, media};
 use super::{
     AspectRatio, AudioMixdown, AudioMode, AudioPreviewChunk, AudioWaveformSummary,
     CancellationToken, CropMargins, DeinterlaceMode, DenoiseMode, OutputFormat, PreviewFrame,
-    PreviewPair, SharpenMode, SilenceInterval, SilenceReport, SubtitleMode, TranscodeOptions,
-    VideoRotation, mux,
+    PreviewPair, SharpenMode, SilenceInterval, SilenceReport, StreamPreviewOptions, SubtitleMode,
+    TranscodeOptions, VideoRotation, mux,
     track::{
         BuiltVideoGraph, build_full_video_graph, compute_target_dimensions, filters,
         push_audio_effects, ready,
@@ -635,7 +635,15 @@ impl PersistentGraphs {
                 source_height: self.src_h,
             }
         } else {
-            raw.clone()
+            // Empty `bgra` signals "identical to raw" so UI reuses the raw texture with zero clone/memcmp.
+            PreviewFrame {
+                width: raw.width,
+                height: raw.height,
+                bgra: Vec::new(),
+                timestamp_seconds: raw.timestamp_seconds,
+                source_width: raw.source_width,
+                source_height: raw.source_height,
+            }
         };
         Ok(Some(PreviewPair {
             raw,
@@ -646,6 +654,84 @@ impl PersistentGraphs {
     }
 }
 
+/// Zero-filter direct `libswscale` BGRA converter for silky 60fps raw source playback.
+struct FastRawScaler {
+    src_w: u32,
+    src_h: u32,
+    src_fmt: av::format::Pixel,
+    dst_w: u32,
+    dst_h: u32,
+    scaler: av::software::scaling::Context,
+    out_frame: frame::Video,
+}
+
+impl FastRawScaler {
+    fn build(frame: &frame::Video, sar: Rational, max_dimension: u32) -> Result<Self, av::Error> {
+        let src_w = frame.width().max(2);
+        let src_h = frame.height().max(2);
+        let sar_ratio = if sar.0 > 0 && sar.1 > 0 {
+            f64::from(sar.0) / f64::from(sar.1)
+        } else {
+            1.0
+        };
+        let disp_w = ((f64::from(src_w) * sar_ratio).round() as u32).max(2);
+        let disp_h = src_h;
+        let cap = max_dimension.max(64);
+        let (dst_w, dst_h) = if disp_w.max(disp_h) > cap {
+            let scale = f64::from(cap) / f64::from(disp_w.max(disp_h));
+            let w = (((f64::from(disp_w) * scale) / 2.0).round() as u32 * 2).max(2);
+            let h = (((f64::from(disp_h) * scale) / 2.0).round() as u32 * 2).max(2);
+            (w, h)
+        } else {
+            ((disp_w / 2 * 2).max(2), (disp_h / 2 * 2).max(2))
+        };
+        let scaler = av::software::scaling::Context::get(
+            frame.format(),
+            src_w,
+            src_h,
+            av::format::Pixel::BGRA,
+            dst_w,
+            dst_h,
+            av::software::scaling::Flags::BILINEAR,
+        )?;
+        Ok(Self {
+            src_w,
+            src_h,
+            src_fmt: frame.format(),
+            dst_w,
+            dst_h,
+            scaler,
+            out_frame: frame::Video::empty(),
+        })
+    }
+
+    fn process(&mut self, frame: &frame::Video, pts_secs: f64) -> Result<PreviewPair, av::Error> {
+        self.scaler.run(frame, &mut self.out_frame)?;
+        let raw = PreviewFrame {
+            width: self.dst_w,
+            height: self.dst_h,
+            bgra: pack_bgra(&self.out_frame),
+            timestamp_seconds: pts_secs,
+            source_width: self.src_w,
+            source_height: self.src_h,
+        };
+        let filtered = PreviewFrame {
+            width: self.dst_w,
+            height: self.dst_h,
+            bgra: Vec::new(),
+            timestamp_seconds: pts_secs,
+            source_width: self.src_w,
+            source_height: self.src_h,
+        };
+        Ok(PreviewPair {
+            raw,
+            filtered,
+            source_bytes: None,
+            encoded_bytes: None,
+        })
+    }
+}
+
 fn sleep_cancellable(duration: Duration, cancel: &CancellationToken) -> bool {
     let deadline = Instant::now() + duration;
     while !cancel.is_cancelled() {
@@ -653,7 +739,7 @@ fn sleep_cancellable(duration: Duration, cancel: &CancellationToken) -> bool {
         if now >= deadline {
             return true;
         }
-        let step = (deadline - now).min(Duration::from_millis(8));
+        let step = (deadline - now).min(Duration::from_millis(6));
         std::thread::sleep(step);
     }
     false
@@ -661,12 +747,14 @@ fn sleep_cancellable(duration: Duration, cancel: &CancellationToken) -> bool {
 
 /// Continuously decode & filter video frames in-process without reopening the file or
 /// rebuilding filter graphs per frame. Loops smoothly inside `[start_seconds, end_seconds]`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn stream_preview(
     input: &Path,
     start_seconds: f64,
     end_seconds: Option<f64>,
     opts: &TranscodeOptions,
     max_dimension: u32,
+    stream_opts: &StreamPreviewOptions,
     cancel: &CancellationToken,
     on_frame: &mut dyn FnMut(PreviewPair) -> bool,
 ) -> Result<(), av::Error> {
@@ -708,8 +796,18 @@ pub(super) fn stream_preview(
     let loop_end = end_seconds
         .unwrap_or(duration_seconds)
         .clamp(loop_start + 0.1, duration_seconds.max(loop_start + 0.1));
-    // Cap preview playback around 30fps using media PTS spacing (not wall-clock elapsed).
-    let min_pts_step = 0.030_f64;
+    // Raw-only direct playback supports up to ~60fps; dual-filter comparison caps around ~35fps.
+    let min_pts_step = if stream_opts.raw_only {
+        0.015_f64
+    } else {
+        0.028_f64
+    };
+    let read_audio_clock = || -> Option<f64> {
+        stream_opts
+            .audio_clock
+            .as_ref()
+            .and_then(|c| c.lock().ok().and_then(|g| *g))
+    };
 
     let mut loop_iter = 0usize;
     while !cancel.is_cancelled() {
@@ -720,6 +818,7 @@ pub(super) fn stream_preview(
         }
         loop_iter += 1;
         let mut graphs: Option<PersistentGraphs> = None;
+        let mut raw_scaler: Option<FastRawScaler> = None;
 
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum FrameAction {
@@ -740,7 +839,9 @@ pub(super) fn stream_preview(
             let pts_secs = frame
                 .timestamp()
                 .map(|ts| ts as f64 * f64::from(time_base) - origin)
-                .unwrap_or_else(|| last_emitted_pts.map_or(loop_start, |p| p + 0.033))
+                .unwrap_or_else(|| {
+                    last_emitted_pts.map_or(loop_start, |p| p + min_pts_step.max(0.016))
+                })
                 .max(0.);
             if pts_secs < loop_start - 0.03 {
                 return Ok(FrameAction::Continue);
@@ -748,7 +849,6 @@ pub(super) fn stream_preview(
             if pts_secs >= loop_end {
                 return Ok(FrameAction::LoopEnd);
             }
-            // Skip redundant intermediate frames on 60/120fps sources, never dropping <=30fps frames.
             if let Some(prev_pts) = last_emitted_pts
                 && pts_secs >= prev_pts
                 && pts_secs - prev_pts < min_pts_step
@@ -761,28 +861,70 @@ pub(super) fn stream_preview(
             });
             let media_elapsed = (pts_secs - start_pts).max(0.);
             let wall_elapsed = base_wall.elapsed().as_secs_f64();
-            // Drop frame only if decoder fell noticeably behind real time.
-            if emitted_any && wall_elapsed > media_elapsed + 0.14 {
-                return Ok(FrameAction::Continue);
+
+            // Prefer live WASAPI audio master clock when active and within sync window;
+            // otherwise fall back seamlessly to monotonic wall-clock pacing.
+            let audio_ts = read_audio_clock().filter(|a| (pts_secs - *a).abs() < 0.6);
+            if emitted_any {
+                let behind = if let Some(a_ts) = audio_ts {
+                    a_ts - pts_secs > 0.09
+                } else {
+                    wall_elapsed > media_elapsed + 0.12
+                };
+                if behind {
+                    return Ok(FrameAction::Continue);
+                }
             }
-            let needs_rebuild = graphs.as_ref().is_none_or(|g| {
-                g.src_w != frame.width() || g.src_h != frame.height() || g.src_fmt != frame.format()
-            });
-            if needs_rebuild {
-                graphs = Some(PersistentGraphs::build(
-                    input,
-                    frame,
-                    time_base,
-                    sar,
-                    opts,
-                    max_dimension,
-                )?);
-            }
-            if let Some(pair) = graphs.as_mut().unwrap().process(frame, pts_secs)? {
-                let target_wall = Duration::from_secs_f64(media_elapsed);
-                let elapsed = base_wall.elapsed();
-                if target_wall > elapsed && !sleep_cancellable(target_wall - elapsed, cancel) {
-                    return Ok(FrameAction::Stop);
+
+            let pair_opt = if stream_opts.raw_only {
+                let needs_rebuild = raw_scaler.as_ref().is_none_or(|s| {
+                    s.src_w != frame.width()
+                        || s.src_h != frame.height()
+                        || s.src_fmt != frame.format()
+                });
+                if needs_rebuild {
+                    raw_scaler = Some(FastRawScaler::build(frame, sar, max_dimension)?);
+                }
+                Some(raw_scaler.as_mut().unwrap().process(frame, pts_secs)?)
+            } else {
+                let needs_rebuild = graphs.as_ref().is_none_or(|g| {
+                    g.src_w != frame.width()
+                        || g.src_h != frame.height()
+                        || g.src_fmt != frame.format()
+                });
+                if needs_rebuild {
+                    graphs = Some(PersistentGraphs::build(
+                        input,
+                        frame,
+                        time_base,
+                        sar,
+                        opts,
+                        max_dimension,
+                    )?);
+                }
+                graphs.as_mut().unwrap().process(frame, pts_secs)?
+            };
+
+            if let Some(pair) = pair_opt {
+                // Re-sample audio master clock right before presenting for tight A/V sync.
+                let fresh_audio = read_audio_clock().filter(|a| (pts_secs - *a).abs() < 0.6);
+                if let Some(a_ts) = fresh_audio {
+                    let lead = pts_secs - a_ts;
+                    if lead > 0.004 {
+                        let wait = Duration::from_secs_f64((lead - 0.002).min(0.25));
+                        if !sleep_cancellable(wait, cancel) {
+                            return Ok(FrameAction::Stop);
+                        }
+                    }
+                    // Keep wall anchor gently synced in case audio drops out later.
+                    base_pts = Some(pts_secs);
+                    base_wall = Instant::now();
+                } else {
+                    let target_wall = Duration::from_secs_f64(media_elapsed);
+                    let elapsed = base_wall.elapsed();
+                    if target_wall > elapsed && !sleep_cancellable(target_wall - elapsed, cancel) {
+                        return Ok(FrameAction::Stop);
+                    }
                 }
                 last_emitted_pts = Some(pts_secs);
                 emitted_any = true;

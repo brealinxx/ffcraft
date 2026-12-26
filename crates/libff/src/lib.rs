@@ -41,8 +41,9 @@ pub use config::{
     ExtractSubtitleFormat, ExtractSubtitleOptions, ExtractedFrame, FrameRateMode, GifPaletteMode,
     ImagesToVideoOptions, OutputFormat, PerformanceConfig, PreviewFrame, PreviewPair, ProbeOptions,
     ReverseOptions, SharpenMode, SilenceInterval, SilenceReport, StackAudioSource, StackDirection,
-    StackVideosOptions, SubtitleBurnIn, SubtitleMode, TextWatermark, TranscodeOptions,
-    TrimSegmentsOptions, VideoEncoder, VideoRotation, WatermarkOverlay, WatermarkPosition,
+    StackVideosOptions, StreamPreviewOptions, SubtitleBurnIn, SubtitleMode, TextWatermark,
+    TranscodeOptions, TrimSegmentsOptions, VideoEncoder, VideoRotation, WatermarkOverlay,
+    WatermarkPosition,
 };
 pub use core::EngineIdentity;
 pub use error::{Error, ErrorKind, Result};

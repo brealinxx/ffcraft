@@ -15,7 +15,7 @@ use crate::{
         AudioPreviewChunk, AudioWaveformSummary, ConcatOptions, ContactSheetOptions, CropMargins,
         EngineConfig, ExtractFramesOptions, ExtractFramesResult, ExtractSubtitleOptions,
         ImagesToVideoOptions, PreviewPair, ProbeOptions, ReverseOptions, SilenceReport,
-        StackVideosOptions, TranscodeOptions, TrimSegmentsOptions,
+        StackVideosOptions, StreamPreviewOptions, TranscodeOptions, TrimSegmentsOptions,
     },
     error::{Error, ErrorKind, Result},
     format::ProbeReport,
@@ -89,6 +89,7 @@ pub(crate) trait Backend: Send + Sync {
         end_seconds: Option<f64>,
         options: &TranscodeOptions,
         max_dimension: u32,
+        stream_options: &StreamPreviewOptions,
         cancel: &CancellationToken,
         on_frame: &mut dyn FnMut(PreviewPair) -> bool,
     ) -> Result<()>;
@@ -334,12 +335,39 @@ impl Engine {
         cancel: &CancellationToken,
         on_frame: &mut dyn FnMut(PreviewPair) -> bool,
     ) -> Result<()> {
+        self.stream_preview_with_options(
+            input,
+            start_seconds,
+            end_seconds,
+            options,
+            max_dimension,
+            &StreamPreviewOptions::default(),
+            cancel,
+            on_frame,
+        )
+    }
+
+    /// Stream sequential BGRA preview frames with optional raw-only 60fps passthrough and
+    /// live audio master-clock A/V synchronization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_preview_with_options(
+        &self,
+        input: impl AsRef<Path>,
+        start_seconds: f64,
+        end_seconds: Option<f64>,
+        options: &TranscodeOptions,
+        max_dimension: u32,
+        stream_options: &StreamPreviewOptions,
+        cancel: &CancellationToken,
+        on_frame: &mut dyn FnMut(PreviewPair) -> bool,
+    ) -> Result<()> {
         self.inner.backend.stream_preview(
             input.as_ref(),
             start_seconds,
             end_seconds,
             options,
             max_dimension,
+            stream_options,
             cancel,
             on_frame,
         )
@@ -977,6 +1005,7 @@ impl Backend for UnavailableBackend {
         _end_seconds: Option<f64>,
         _options: &TranscodeOptions,
         _max_dimension: u32,
+        _stream_options: &StreamPreviewOptions,
         cancel: &CancellationToken,
         _on_frame: &mut dyn FnMut(PreviewPair) -> bool,
     ) -> Result<()> {

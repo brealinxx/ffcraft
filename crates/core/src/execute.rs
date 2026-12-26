@@ -1162,14 +1162,40 @@ pub fn stream_preview(
     cancel: &crate::libff::CancellationToken,
     on_frame: &mut dyn FnMut(crate::libff::PreviewPair) -> bool,
 ) -> Result<()> {
+    stream_preview_with_options(
+        engine,
+        input,
+        start_seconds,
+        end_seconds,
+        settings,
+        max_dimension,
+        &crate::libff::StreamPreviewOptions::default(),
+        cancel,
+        on_frame,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stream_preview_with_options(
+    engine: &crate::libff::Engine,
+    input: &Path,
+    start_seconds: f64,
+    end_seconds: Option<f64>,
+    settings: &Settings,
+    max_dimension: u32,
+    stream_options: &crate::libff::StreamPreviewOptions,
+    cancel: &crate::libff::CancellationToken,
+    on_frame: &mut dyn FnMut(crate::libff::PreviewPair) -> bool,
+) -> Result<()> {
     let options = preview_options(settings);
     engine
-        .stream_preview(
+        .stream_preview_with_options(
             input,
             start_seconds,
             end_seconds,
             &options,
             max_dimension,
+            stream_options,
             cancel,
             on_frame,
         )

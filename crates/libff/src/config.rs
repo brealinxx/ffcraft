@@ -721,6 +721,17 @@ pub struct PreviewPair {
     pub encoded_bytes: Option<u64>,
 }
 
+/// Options controlling in-process continuous preview streaming (`stream_preview_with_options`).
+#[derive(Clone, Debug, Default)]
+pub struct StreamPreviewOptions {
+    /// When `true`, skips FFmpeg filter graphs and second BGRA copy: decodes source directly
+    /// through `libswscale` into BGRA and allows smooth playback up to 60fps.
+    pub raw_only: bool,
+    /// Optional master audio clock (media seconds) updated by the live WASAPI audio thread.
+    /// `None` inside the mutex indicates audio has not emitted a timestamp yet.
+    pub audio_clock: Option<std::sync::Arc<std::sync::Mutex<Option<f64>>>>,
+}
+
 /// Interleaved stereo `f32` PCM chunk for live WASAPI audio preview (raw + optional filtered).
 #[derive(Clone, Debug)]
 pub struct AudioPreviewChunk {

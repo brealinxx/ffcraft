@@ -28,7 +28,7 @@ pub use compose::{
 pub use execute::{
     BatchPlan, Event, Outcome, OutputOptions, Request, TestClipResult, analyze_audio_preview,
     detect_crop, encode_test_clip, execute, execute_native, plan, preview_options,
-    render_preview_pair, stream_audio_preview, stream_preview,
+    render_preview_pair, stream_audio_preview, stream_preview, stream_preview_with_options,
 };
 pub use handoff::{HANDOFF_FILENAME, WorkspaceHandoff};
 pub use libff;
