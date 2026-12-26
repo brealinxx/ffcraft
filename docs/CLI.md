@@ -63,9 +63,10 @@ Only `version`, `files`, and each file's `input` are required. Omitting `output.
 
 ## Additional CLI Subcommands
 
-Beyond `capabilities`, `probe`, `convert`, `plan`, `run`, and `mcp`, `ffc` provides direct subcommands for everyday workflows (all emitting `version: 1` JSON):
+Beyond `capabilities`, `probe`, `convert`, `plan`, and `run`, `ffc` provides direct subcommands for everyday workflows (all emitting `version: 1` JSON):
 
-- `ffc presets [--mode media|audio|image] [--json]`
+- `ffc presets [--mode media|audio|image|pdf] [--json]`
+- `ffc pdf <info|compress|merge|split|to-images|from-images|rotate|delete-pages|extract-images|watermark> ...`
 - `ffc analyze <file> [--crop] [--audio] [--silence] [--json]`
 - `ffc concat <f1> <f2>... --output <out.mp4>`
 - `ffc split <file> (--segment-seconds N | --max-mib N) [--out-dir DIR]`
@@ -79,32 +80,19 @@ Beyond `capabilities`, `probe`, `convert`, `plan`, `run`, and `mcp`, `ffc` provi
 - `ffc extract-subtitle <file> --output <out.srt> [--stream 0] [--format srt|ass|vtt]`
 - `ffc handoff <file...> [--note TEXT] [convert flags...]`
 
-## MCP Server (`ffc mcp`)
+## Structured JSON Engine Protocol (`ffc exec`)
 
-FFCraft 内置基于 stdio JSON-RPC 2.0 的原生 **Model Context Protocol (MCP)** 服务，支持 Claude Desktop、Cursor、Windsurf、Codex、Cherry Studio、VS Code 等 AI 客户端零 Shell 权限直接调用本机媒体引擎，并可通过「设置 → AI / MCP 与 CLI」一键生成或写入配置；桌面端右下角状态栏会实时展示 MCP 连接与运行状态。
+External automation tools and companions can invoke FFCraft over a stable OS process boundary using:
 
-```json
-{
-  "mcpServers": {
-    "ffcraft": {
-      "command": "F:\\Path\\To\\FFCraft-libff-Windows-x64\\ffc.exe",
-      "args": ["mcp"]
-    }
-  }
-}
+```powershell
+ffc capabilities --json
+ffc exec <op> --spec <spec.json|->
 ```
 
-### MCP Tools
+Supported `<op>` values: `probe`, `plan`, `convert`, `compose`, `analyze`, `preset_manage`, `handoff`, `pdf`, `metadata`, `texture`, `qc`, `asset`. Passing `--spec -` reads the UTF-8 JSON payload from stdin and writes a single JSON response to stdout (diagnostics go to stderr).
 
-| Tool | Purpose |
-| --- | --- |
-| `media_probe` | Probe local media files (streams, duration, resolution, codecs, GPU availability). |
-| `media_scan_dir` | Read-only scan of a local folder for videos, audios, or images with recursion and size/kind filters. |
-| `media_plan` | Read-only dry-run preflight: validates paths/settings (including spoken timestamps like `1:30`), checks non-destructive output naming, estimates bitrate, returns command preview. |
-| `media_convert` | Single/batch conversion with atomic `persist_noclobber`, GPU auto-fallback, aspect-ratio adaptation (with blurred/black/white/crop fit), hard/soft subtitles, text & image watermarks, localized mosaic/blur masking, video/audio fades, auto black-bar crop, speed, diff-palette GIF, audio compressor/loudnorm/vocal-removal/silence-trim/A-V delay, external audio mix/replace, and output verification. |
-| `media_compose` | Multi-file & structural operations: `concat`, `split`, `trim_segments` (keep or remove middle intervals), `reverse`, `stack_videos` (horizontal/vertical), `extract_frames`, `contact_sheet`, `image_audio_to_video`, `images_to_video` (photo slideshow), and `extract_subtitle`. |
-| `media_preview_analyze` | Detect black-bar crop margins (`crop`), analyze raw vs processed audio peak/RMS dBFS & clipping (`audio`), detect silent intervals & speech segments (`silence`), or measure encoded image size savings (`image_size`). |
-| `preset_manage` | List, get, save, rename, or delete presets shared directly with the desktop workspace (`presets.json`). |
-| `workspace_handoff` | Send prepared files and settings into the FFCraft desktop window for live Before/After preview before starting. |
+## Standalone MCP Companion (`ffcraft-mcp`)
 
-Resources: `ffcraft://capabilities`, `ffcraft://presets`, `ffcraft://recipes`. Prompts: `compress_for_chat`, `burn_subtitles`, `make_hq_gif`, `podcast_audio_master`, `vertical_social_video`, `remove_middle_or_silences`, `photo_slideshow`, `video_contact_sheet`.
+Model Context Protocol (MCP) server support is distributed separately as the standalone `ffcraft-mcp` binary (FFCraft Pro) to preserve a clean GPL-3.0-or-later process boundary. `ffc mcp` is not built into the open-source CLI; instead, `ffcraft-mcp` discovers `ffc.exe` and invokes it strictly via `ffc capabilities --json` and `ffc exec <op> --spec -`.
+
+When `ffcraft-mcp.exe` is placed beside `FFCraft.exe` or on `PATH`, the desktop app automatically enables **Settings → AI / MCP & CLI** one-click client setup and live footer MCP status badges. Full MCP tool, resource, prompt, and licensing documentation lives in the `FFCraft-Pro` repository (`docs/MCP.md` and `docs/PACKAGING_AND_LICENSING.md`).

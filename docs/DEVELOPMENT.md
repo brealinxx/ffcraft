@@ -29,8 +29,9 @@ git diff --check
 pwsh -ExecutionPolicy Bypass -File scripts/rust/build-windows.ps1 -Test
 ```
 
-- `.cargo/config.toml` 将本地 Cargo target 统一指向仓库上一级的 `.cargo-targets/ffguitool`。
-- 构建脚本默认查找同级 `libff-sdk/installed/x64-windows-release`（可通过 `FFMPEG_DIR` 覆盖），在 `TestResults/libff-current` 更新便携目录（含 `FFCraft.exe`、`ffc.exe`、`ffcraft-cli.exe` 与随包 DLL）和 ZIP，并输出压缩及解压体积。
+- `.cargo/config.toml` 将本地 Cargo target 统一指向仓库上一级的 `.cargo-targets/ffcraft`。
+- 构建脚本默认查找同级 `../.cargo-targets/libff-sdk/installed/x64-windows-release`（可通过 `FFMPEG_DIR` 覆盖），在 `TestResults/libff-current` 更新开源便携目录（含 `FFCraft.exe`、`ffc.exe`、`ffcraft-cli.exe`、随包 DLL、许可证与 `manifest.json`）及 ZIP，并输出压缩与解压体积。
+- 如需将开源便携包与独立商业扩展 `ffcraft-mcp.exe` 组装为全功能 Pro 测试包，请在开源便携目录生成后执行同级 `FFCraft-Pro` 仓库中的 `packaging/build-pro-bundle.ps1`（详见商业仓 `docs/PACKAGING_AND_LICENSING.md`）。
 
 ## 相关文档 / Related docs
 
