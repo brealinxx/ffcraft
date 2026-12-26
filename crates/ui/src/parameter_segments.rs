@@ -369,87 +369,223 @@ pub(super) trait DraggableSegments: Sized + 'static {
         } else {
             cx.theme().primary
         };
-        let mut list = div()
-            .relative()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(ITEM_GAP))
-            .child(
-                // Gliding tonal highlight pill + crisp 3px left primary accent bar
+        let total_h = if items.is_empty() {
+            0.
+        } else {
+            items.len() as f32 * pitch - ITEM_GAP
+        };
+        // Place both the gliding indicator and every row at the exact same `px(idx * pitch)`
+        // coordinate so fractional DPI / UI-scale rounding never accumulates vertical drift
+        // between the lower items and the selection highlight pill.
+        let mut list = div().relative().w_full().h(px(total_h)).flex_none().child(
+            // Gliding tonal highlight pill + crisp 3px left primary accent bar
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(indicator_top)
+                .h(px(ITEM_H))
+                .rounded(Radius::CONTROL)
+                .bg(active_fill)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(7.))
+                        .bottom(px(7.))
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(cx.theme().primary),
+                ),
+        );
+        for (idx, (value, btn_id, icon, label)) in items.into_iter().enumerate() {
+            let is_active = value == selected;
+            let choose = choose.clone();
+            list = list.child(
                 div()
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(indicator_top)
+                    .top(px(idx as f32 * pitch))
                     .h(px(ITEM_H))
-                    .rounded(Radius::CONTROL)
-                    .bg(active_fill)
                     .child(
-                        div()
-                            .absolute()
-                            .left(px(0.))
-                            .top(px(7.))
-                            .bottom(px(7.))
-                            .w(px(3.))
-                            .rounded_full()
-                            .bg(cx.theme().primary),
-                    ),
-            );
-        for (value, btn_id, icon, label) in items {
-            let is_active = value == selected;
-            let choose = choose.clone();
-            list = list.child(
-                ui_button::button(btn_id)
-                    .accessibility_label(label)
-                    .tooltip(label)
-                    .h(px(ITEM_H))
-                    .w_full()
-                    .px(px(10.))
-                    .rounded(Radius::CONTROL)
-                    .justify_start()
-                    .custom(
-                        ButtonCustomVariant::new(cx)
-                            .color(cx.theme().transparent)
-                            .foreground(if is_active {
-                                active_text
-                            } else {
-                                cx.theme().foreground.opacity(0.84)
-                            })
-                            .hover(if is_active {
-                                cx.theme().transparent
-                            } else {
-                                hover_fill
-                            })
-                            .active(cx.theme().transparent)
-                            .shadow(false),
-                    )
-                    .toggled(is_active)
-                    .when(!is_active, |b| b.cursor_pointer())
-                    .when(is_active, |b| b.font_weight(FontWeight::SEMIBOLD))
-                    .child(
-                        div()
-                            .flex()
+                        ui_button::button(btn_id)
+                            .accessibility_label(label)
+                            .tooltip(label)
+                            .h_full()
                             .w_full()
-                            .items_center()
-                            .gap(Space::CONTROL)
+                            .px(px(10.))
+                            .rounded(Radius::CONTROL)
+                            .justify_start()
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(cx.theme().transparent)
+                                    .foreground(if is_active {
+                                        active_text
+                                    } else {
+                                        cx.theme().foreground.opacity(0.84)
+                                    })
+                                    .hover(if is_active {
+                                        cx.theme().transparent
+                                    } else {
+                                        hover_fill
+                                    })
+                                    .active(cx.theme().transparent)
+                                    .shadow(false),
+                            )
+                            .toggled(is_active)
+                            .when(!is_active, |b| b.cursor_pointer())
+                            .when(is_active, |b| b.font_weight(FontWeight::SEMIBOLD))
                             .child(
                                 div()
-                                    .w(px(18.))
-                                    .flex_none()
                                     .flex()
-                                    .justify_center()
-                                    .child(Icon::new(icon).size(px(15.))),
+                                    .w_full()
+                                    .items_center()
+                                    .gap(Space::CONTROL)
+                                    .child(
+                                        div()
+                                            .w(px(18.))
+                                            .flex_none()
+                                            .flex()
+                                            .justify_center()
+                                            .child(Icon::new(icon).size(px(15.))),
+                                    )
+                                    .child(div().flex_1().min_w_0().text_ellipsis().child(label)),
                             )
-                            .child(div().flex_1().min_w_0().text_ellipsis().child(label)),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if value != selected {
-                            choose(this, value, window, cx);
-                        }
-                    })),
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if value != selected {
+                                    choose(this, value, window, cx);
+                                }
+                            })),
+                    ),
             );
         }
         list
+    }
+
+    /// Clean underline tab bar (transparent resting background, 1px hairline baseline,
+    /// physics-gliding 2px primary active indicator) so navigation tabs look unmistakably
+    /// distinct from form selectors and dropdown values below.
+    fn underline_tabs<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        items: Vec<(T, &'static str, &'static str, bool, Option<String>)>,
+        selected: T,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        choose: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + Clone + 'static,
+    ) -> Div {
+        let count = items.len().max(1);
+        let active_idx = items.iter().position(|(v, ..)| *v == selected).unwrap_or(0);
+        let busy = self.segments_disabled();
+        let dark = cx.theme().mode.is_dark();
+        let primary_fg = if dark {
+            cx.theme().sidebar_primary_foreground
+        } else {
+            cx.theme().primary
+        };
+        let hover_bg = if dark {
+            gpui_kit::white().opacity(0.045)
+        } else {
+            gpui_kit::Hsla::from(gpui_kit::rgb(0x1f2d47)).opacity(0.045)
+        };
+        let slot_w = 1. / count as f32;
+        let target_x = active_idx as f32 * slot_w;
+        let x = motion::spring_value(
+            (id, "underline-x"),
+            target_x,
+            motion::fast_spatial_spring(),
+            window,
+            cx,
+        );
+        let bar_w = slot_w * 0.62;
+        let bar_left = (x + (slot_w - bar_w) * 0.5).clamp(0., 1. - bar_w);
+
+        let mut row = div().flex().w_full().h(px(32.)).items_stretch();
+        for (value, btn_id, label, has_dot, badge) in items {
+            let is_active = value == selected;
+            let choose = choose.clone();
+            let btn = ui_button::button(btn_id)
+                .h_full()
+                .flex_1()
+                .min_w_0()
+                .px(px(4.))
+                .rounded(px(5.))
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(cx.theme().transparent)
+                        .foreground(if is_active {
+                            primary_fg
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .hover(if is_active || busy {
+                            cx.theme().transparent
+                        } else {
+                            hover_bg
+                        })
+                        .active(cx.theme().transparent)
+                        .shadow(false),
+                )
+                .toggled(is_active)
+                .disabled(busy)
+                .when(!busy && !is_active, |b| b.cursor_pointer())
+                .when(is_active, |b| b.font_weight(FontWeight::SEMIBOLD))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.))
+                        .min_w_0()
+                        .text_size(crate::design_tokens::scaled_px(12.5))
+                        .child(div().truncate().child(label))
+                        .when(has_dot, |el| {
+                            el.child(
+                                div()
+                                    .size(px(5.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(primary_fg.opacity(0.90)),
+                            )
+                        })
+                        .when_some(badge, |el, count_text| {
+                            el.child(
+                                div()
+                                    .px(px(4.))
+                                    .rounded_full()
+                                    .bg(cx.theme().primary.opacity(if dark { 0.22 } else { 0.14 }))
+                                    .text_color(primary_fg)
+                                    .text_size(px(10.))
+                                    .child(count_text),
+                            )
+                        }),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if !this.segments_disabled() && value != selected {
+                        choose(this, value, window, cx);
+                    }
+                }));
+            row = row.child(btn);
+        }
+
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(if dark { 0.85 } else { 0.78 }))
+            .child(row)
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-1.))
+                    .left(relative(bar_left))
+                    .w(relative(bar_w))
+                    .h(px(2.))
+                    .rounded_full()
+                    .bg(cx.theme().primary),
+            )
     }
 }

@@ -43,12 +43,17 @@ fn wheel_inside_populated_queue_stays_inside_at_its_edge(cx: &mut TestAppContext
             assert!(queue.offset().y < px(0.));
             assert_eq!(queue.bounds().top(), start);
         }
-        // In the unified sidebar + workbench layout, the file queue sits in its own
-        // full-height sidebar column while the right workbench scrolls independently.
-        let param_top_before = window.find("trial-reset-params").bounds().top();
-        window.scroll("trial-reset-params", down, cx);
+        // In Scheme A (sidebar + center stage + rightmost Parameters Inspector), the file queue
+        // and the inspector body scroll independently while the inspector header stays sticky.
+        let header_top_before = window.find("trial-reset-params").bounds().top();
+        let format_top_before = window.find("trial-media-format").bounds().top();
+        window.scroll("trial-media-format", down, cx);
         assert_eq!(queue.bounds().top(), start);
-        assert!(window.find("trial-reset-params").bounds().top() < param_top_before);
+        assert_eq!(
+            window.find("trial-reset-params").bounds().top(),
+            header_top_before
+        );
+        assert!(window.find("trial-media-format").bounds().top() < format_top_before);
     })
     .unwrap();
 }

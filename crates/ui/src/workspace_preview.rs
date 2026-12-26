@@ -92,6 +92,14 @@ impl ChannelView {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct PlaybackOverride {
+    pub path: PathBuf,
+    pub duration: f64,
+    pub has_audio: bool,
+    pub is_test_clip: bool,
+}
+
 pub(super) struct PreviewState {
     pub expanded: bool,
     pub target_row: Option<u64>,
@@ -124,8 +132,12 @@ pub(super) struct PreviewState {
     pub audio_muted: Arc<AtomicBool>,
     pub audio_ab_original: Arc<AtomicBool>,
     pub audio_flush_req: Arc<AtomicBool>,
-    pub audio_clock_ts: Arc<Mutex<f64>>,
+    pub audio_clock_ts: Arc<Mutex<Option<f64>>>,
     pub audio_error: Option<String>,
+    /// `true` when playing original media directly in Theater (e.g. from queue ▶ or test clip).
+    pub playback_raw_only: bool,
+    /// Optional temporary media override (such as an encoded 5s test clip) played inside Theater.
+    pub playback_override: Option<PlaybackOverride>,
     /// `None` = auto-enable Before/After split when edits exist (always on for Image); `Some(v)` = user override.
     pub split_override: Option<bool>,
     pub split_ratio: f32,
@@ -177,8 +189,10 @@ impl Default for PreviewState {
             audio_muted: Arc::new(AtomicBool::new(false)),
             audio_ab_original: Arc::new(AtomicBool::new(false)),
             audio_flush_req: Arc::new(AtomicBool::new(false)),
-            audio_clock_ts: Arc::new(Mutex::new(0.)),
+            audio_clock_ts: Arc::new(Mutex::new(None)),
             audio_error: None,
+            playback_raw_only: false,
+            playback_override: None,
             split_override: None,
             split_ratio: 0.5,
             dragging_split: false,
@@ -549,9 +563,10 @@ impl TrialWorkspace {
     ) {
         let ch = self.preview.channel_view;
         let raw_img = render_image_from_frame(&pair.raw, ch, cx);
-        let flt_img = if pair.raw.width == pair.filtered.width
-            && pair.raw.height == pair.filtered.height
-            && pair.raw.bgra == pair.filtered.bgra
+        let flt_img = if pair.filtered.bgra.is_empty()
+            || (pair.raw.width == pair.filtered.width
+                && pair.raw.height == pair.filtered.height
+                && pair.raw.bgra == pair.filtered.bgra)
         {
             raw_img.clone()
         } else {
@@ -659,7 +674,18 @@ impl TrialWorkspace {
             if self.preview.playing {
                 let sig = visual_settings_signature(&path, &settings, 0);
                 if sig != self.preview.stream_settings_sig {
-                    self.start_playback_stream(path, settings, kind, info.has_audio, 0, window, cx);
+                    let dur = self.preview.duration;
+                    self.start_playback_stream(
+                        path,
+                        settings,
+                        kind,
+                        info.has_audio,
+                        0,
+                        true,
+                        dur,
+                        window,
+                        cx,
+                    );
                 }
             }
             return;
@@ -667,19 +693,42 @@ impl TrialWorkspace {
 
         // During smooth streaming playback, only restart the stream if visual/audio settings or theater changed.
         if self.preview.playing {
+            if let Some(ov) = self.preview.playback_override.clone() {
+                let ov_settings = Settings::new(Mode::Media);
+                let stream_dim = 1280;
+                let sig = visual_settings_signature(&ov.path, &ov_settings, stream_dim);
+                if sig != self.preview.stream_settings_sig {
+                    self.start_playback_stream(
+                        ov.path,
+                        ov_settings,
+                        PreviewKind::Video,
+                        ov.has_audio,
+                        stream_dim,
+                        true,
+                        ov.duration,
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
+            let raw_only = self.preview.playback_raw_only || !has_visual_edits(&settings);
             let stream_dim = if self.preview_is_theater_open() {
-                960
+                if raw_only { 1280 } else { 960 }
             } else {
                 640
             };
             let settings_sig = visual_settings_signature(&path, &settings, stream_dim);
             if settings_sig != self.preview.stream_settings_sig {
+                let dur = self.preview.duration;
                 self.start_playback_stream(
                     path,
                     settings,
                     kind,
                     info.has_audio,
                     stream_dim,
+                    raw_only,
+                    dur,
                     window,
                     cx,
                 );
@@ -910,6 +959,8 @@ impl TrialWorkspace {
         kind: PreviewKind,
         has_audio: bool,
         max_dim: u32,
+        raw_only: bool,
+        media_duration: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -928,10 +979,16 @@ impl TrialWorkspace {
         self.preview.debounce_task = None;
         self.preview.loading_since = None;
         self.preview.audio_error = None;
+        self.preview.audio_flush_req.store(true, Ordering::Relaxed);
 
-        let dur = self.preview.duration.max(0.1);
-        let trim_in = settings.trim_start.clamp(0., (dur - 0.1).max(0.));
-        let trim_out = settings.trim_end.unwrap_or(dur).clamp(trim_in + 0.1, dur);
+        let dur = media_duration.max(0.1);
+        let (trim_in, trim_out) = if raw_only && self.preview.playback_raw_only {
+            (0.0, dur)
+        } else {
+            let t_in = settings.trim_start.clamp(0., (dur - 0.1).max(0.));
+            let t_out = settings.trim_end.unwrap_or(dur).clamp(t_in + 0.1, dur);
+            (t_in, t_out)
+        };
         let start = if self.preview.timestamp >= trim_in && self.preview.timestamp < trim_out - 0.1
         {
             self.preview.timestamp
@@ -944,20 +1001,24 @@ impl TrialWorkspace {
         self.preview.stream_settings_sig = visual_settings_signature(&path, &settings, max_dim);
         self.preview.playing = true;
         if let Ok(mut clock) = self.preview.audio_clock_ts.lock() {
-            *clock = start;
+            *clock = None;
         }
 
         // Start native WASAPI audio playback thread when media contains audio and audio is not removed.
         let want_audio = (kind == PreviewKind::Audio || has_audio)
-            && settings.audio != core::Audio::Remove
-            && settings.format != Format::Gif;
+            && (raw_only && self.preview.playback_raw_only
+                || (settings.audio != core::Audio::Remove && settings.format != Format::Gif));
         let audio_done = Arc::new(AtomicBool::new(!want_audio));
         if want_audio {
             let audio_cancel = core::libff::CancellationToken::default();
             self.preview.audio_cancel = Some(audio_cancel.clone());
             let engine_a = engine.clone();
             let path_a = path.clone();
-            let settings_a = settings.clone();
+            let settings_a = if raw_only && self.preview.playback_raw_only {
+                Settings::new(Mode::Media)
+            } else {
+                settings.clone()
+            };
             let muted_flag = self.preview.audio_muted.clone();
             let ab_orig_flag = self.preview.audio_ab_original.clone();
             let flush_flag = self.preview.audio_flush_req.clone();
@@ -983,9 +1044,9 @@ impl TrialWorkspace {
                                 return false;
                             }
                             if let Ok(mut ts) = clock_ts.lock() {
-                                *ts = chunk.timestamp_seconds;
+                                *ts = Some(chunk.timestamp_seconds);
                             }
-                            let use_orig = ab_orig_flag.load(Ordering::Relaxed);
+                            let use_orig = raw_only || ab_orig_flag.load(Ordering::Relaxed);
                             let pcm = if use_orig || chunk.filtered_f32.is_empty() {
                                 &chunk.raw_f32
                             } else {
@@ -1042,7 +1103,7 @@ impl TrialWorkspace {
                     if cancel.is_cancelled() {
                         break;
                     }
-                    let ts = clock_ui.lock().map(|g| *g).unwrap_or(start);
+                    let ts = clock_ui.lock().ok().and_then(|g| *g).unwrap_or(start);
                     let done = audio_done.load(Ordering::Relaxed);
                     let keep = this
                         .update_in(cx, |this, _, cx| {
@@ -1068,19 +1129,24 @@ impl TrialWorkspace {
         }
 
         // Video streaming worker: bounded channel keeps latency near zero and prevents UI backlog.
-        let (tx, rx) = mpsc::sync_channel::<core::libff::PreviewPair>(2);
+        let (tx, rx) = mpsc::sync_channel::<core::libff::PreviewPair>(3);
         let cancel_worker = cancel.clone();
+        let stream_opts = core::libff::StreamPreviewOptions {
+            raw_only,
+            audio_clock: want_audio.then(|| self.preview.audio_clock_ts.clone()),
+        };
         let _ = thread::Builder::new()
             .name("libff-preview-stream".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let _ = core::stream_preview(
+                let _ = core::stream_preview_with_options(
                     &engine,
                     &path,
                     start,
                     Some(trim_out),
                     &settings,
                     max_dim,
+                    &stream_opts,
                     &cancel_worker,
                     &mut |pair| {
                         if cancel_worker.is_cancelled() {
@@ -1097,7 +1163,7 @@ impl TrialWorkspace {
         self.preview.play_task = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(Duration::from_millis(10))
                     .await;
                 if cancel.is_cancelled() {
                     break;
@@ -1139,11 +1205,181 @@ impl TrialWorkspace {
         }));
     }
 
+    pub(super) fn on_preview_theater_closed(&mut self) {
+        self.stop_playback_stream();
+        self.preview.playback_raw_only = false;
+        if self.preview.playback_override.take().is_some() {
+            if let Some((_, _, info, _, _)) = self.selected_preview_row() {
+                self.preview.duration = info.duration.max(0.);
+                self.preview.timestamp = self
+                    .preview
+                    .timestamp
+                    .clamp(0., (self.preview.duration - 0.05).max(0.));
+            }
+            self.preview.signature = 0;
+        } else {
+            self.preview.signature = 0;
+        }
+    }
+
+    pub(super) fn open_source_in_theater(
+        &mut self,
+        row_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.details = None;
+        self.set_selected(Some(row_id), cx);
+        self.preview.playback_override = None;
+        self.preview.playback_raw_only = true;
+        self.preview.split_override = Some(false);
+        self.show_preview_theater(window, cx);
+        if let Some((_, path, info, _, kind)) = self.selected_preview_row()
+            && kind != PreviewKind::Image
+            && kind != PreviewKind::Pdf
+            && path.is_file()
+            && info.duration > 0.1
+        {
+            self.preview.target_row = Some(row_id);
+            self.preview.target_path = Some(path.clone());
+            self.preview.target_file_exists = true;
+            self.preview.duration = info.duration.max(0.1);
+            self.preview.timestamp = 0.;
+            let settings = Settings::new(Mode::Media);
+            let stream_dim = if kind == PreviewKind::Audio { 0 } else { 1280 };
+            self.start_playback_stream(
+                path,
+                settings,
+                kind,
+                info.has_audio,
+                stream_dim,
+                true,
+                info.duration,
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_test_clip_in_theater(
+        &mut self,
+        clip_path: PathBuf,
+        clip_duration: f64,
+        has_audio: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !clip_path.is_file() {
+            return;
+        }
+        self.preview.playback_override = Some(PlaybackOverride {
+            path: clip_path.clone(),
+            duration: clip_duration.max(0.5),
+            has_audio,
+            is_test_clip: true,
+        });
+        self.preview.playback_raw_only = true;
+        self.preview.split_override = Some(false);
+        self.preview.duration = clip_duration.max(0.5);
+        self.preview.timestamp = 0.;
+        self.show_preview_theater(window, cx);
+        let settings = Settings::new(Mode::Media);
+        self.start_playback_stream(
+            clip_path,
+            settings,
+            PreviewKind::Video,
+            has_audio,
+            1280,
+            true,
+            clip_duration.max(0.5),
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn step_preview_time(
+        &mut self,
+        delta: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dur = self
+            .preview
+            .playback_override
+            .as_ref()
+            .map_or(self.preview.duration, |ov| ov.duration);
+        if dur <= 0.1 {
+            return;
+        }
+        let next = (self.preview.timestamp + delta).clamp(0., (dur - 0.05).max(0.));
+        self.preview.timestamp = (next * 10.).round() / 10.;
+        self.preview.audio_flush_req.store(true, Ordering::Relaxed);
+        if self.preview.playing {
+            self.preview.stream_settings_sig = 0; // seamlessly seek active stream
+            if let Some(ov) = self.preview.playback_override.clone() {
+                self.start_playback_stream(
+                    ov.path,
+                    Settings::new(Mode::Media),
+                    PreviewKind::Video,
+                    ov.has_audio,
+                    1280,
+                    true,
+                    ov.duration,
+                    window,
+                    cx,
+                );
+            } else if let Some((_, path, info, _, kind)) = self.selected_preview_row() {
+                let settings = self.current().clone();
+                let raw_only = self.preview.playback_raw_only || !has_visual_edits(&settings);
+                let stream_dim = if kind == PreviewKind::Audio {
+                    0
+                } else if self.preview_is_theater_open() {
+                    if raw_only { 1280 } else { 960 }
+                } else {
+                    640
+                };
+                self.start_playback_stream(
+                    path,
+                    settings,
+                    kind,
+                    info.has_audio,
+                    stream_dim,
+                    raw_only,
+                    dur,
+                    window,
+                    cx,
+                );
+            }
+        } else {
+            self.preview.signature = 0;
+        }
+        cx.notify();
+    }
+
     pub(super) fn toggle_preview_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview.playing {
             self.stop_playback_stream();
             self.preview.signature = 0; // refresh crisp paused frame at current timestamp
             cx.notify();
+            return;
+        }
+        if let Some(ov) = self.preview.playback_override.clone() {
+            if ov.path.is_file() {
+                self.start_playback_stream(
+                    ov.path,
+                    Settings::new(Mode::Media),
+                    PreviewKind::Video,
+                    ov.has_audio,
+                    1280,
+                    true,
+                    ov.duration,
+                    window,
+                    cx,
+                );
+                cx.notify();
+            }
             return;
         }
         if self.preview.duration <= 0.1 {
@@ -1152,16 +1388,30 @@ impl TrialWorkspace {
         let Some((_id, path, info, _mode, kind)) = self.selected_preview_row() else {
             return;
         };
-        if kind == PreviewKind::Image || !path.is_file() {
+        if kind == PreviewKind::Image || kind == PreviewKind::Pdf || !path.is_file() {
             return;
         }
         let settings = self.current().clone();
-        let stream_dim = if self.preview_is_theater_open() {
-            960
+        let raw_only = self.preview.playback_raw_only || !has_visual_edits(&settings);
+        let stream_dim = if kind == PreviewKind::Audio {
+            0
+        } else if self.preview_is_theater_open() {
+            if raw_only { 1280 } else { 960 }
         } else {
             640
         };
-        self.start_playback_stream(path, settings, kind, info.has_audio, stream_dim, window, cx);
+        let dur = self.preview.duration;
+        self.start_playback_stream(
+            path,
+            settings,
+            kind,
+            info.has_audio,
+            stream_dim,
+            raw_only,
+            dur,
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -1239,6 +1489,7 @@ impl TrialWorkspace {
             return;
         };
         let settings = self.current().clone();
+        let clip_has_audio = info.has_audio && settings.audio != core::Audio::Remove;
         let start = self.preview.timestamp;
         self.preview.test_clip_busy = true;
         self.preview.test_clip_info = Some(
@@ -1253,7 +1504,7 @@ impl TrialWorkspace {
                     core::encode_test_clip(&engine, &path, &settings, &info, start, 5.0, &cancel)
                 })
                 .await;
-            let _ = this.update_in(cx, |this, _, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.preview.test_clip_busy = false;
                 match result {
                     Ok(clip) => {
@@ -1274,8 +1525,15 @@ impl TrialWorkspace {
                                 clip.clip_duration
                             )
                         });
-                        cx.open_with_system(&clip.path);
+                        let play_path = clip.path.clone();
                         this.preview.test_clip_path = Some(clip.path);
+                        this.open_test_clip_in_theater(
+                            play_path,
+                            clip.clip_duration,
+                            clip_has_audio,
+                            window,
+                            cx,
+                        );
                     }
                     Err(err) => {
                         this.preview.test_clip_info = None;
@@ -1360,11 +1618,11 @@ impl TrialWorkspace {
         let s = self.current().clone();
         let dark = cx.theme().mode.is_dark();
         let card_bg = if dark {
-            white().opacity(0.03)
+            gpui_kit::Hsla::from(gpui_kit::rgb(0x1c2028))
         } else {
-            gpui_kit::Hsla::from(gpui_kit::rgb(0x1f2d47)).opacity(0.03)
+            gpui_kit::Hsla::from(gpui_kit::rgb(0xffffff))
         };
-        let card_border = cx.theme().border;
+        let card_border = cx.theme().border.opacity(if dark { 0.85 } else { 0.80 });
 
         // Smooth cubic-bezier(0.32, 0.72, 0, 1) expand/collapse continuity per UI_MOTION_GUIDE.md
         let expand_progress = if theater {
@@ -1568,6 +1826,32 @@ impl TrialWorkspace {
             None
         };
 
+        let active_external_path = if theater {
+            self.preview
+                .playback_override
+                .as_ref()
+                .map(|ov| ov.path.clone())
+                .unwrap_or_else(|| path.clone())
+        } else {
+            path.clone()
+        };
+        let playback_mode_badge = if theater {
+            if self
+                .preview
+                .playback_override
+                .as_ref()
+                .is_some_and(|ov| ov.is_test_clip)
+            {
+                Some(self.text("5s 试压回放 · 60fps", "5s Test Clip · 60fps"))
+            } else if self.preview.playback_raw_only {
+                Some(self.text("原片直通 · 60fps", "Source Direct · 60fps"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let header = div()
             .flex()
             .flex_wrap()
@@ -1591,6 +1875,22 @@ impl TrialWorkspace {
                                 self.text("实时预览", "Live preview")
                             }),
                     )
+                    .when_some(playback_mode_badge, |el, badge| {
+                        el.child(
+                            div()
+                                .caption()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(cx.theme().primary.opacity(if dark { 0.20 } else { 0.12 }))
+                                .text_color(if dark {
+                                    cx.theme().sidebar_primary_foreground
+                                } else {
+                                    cx.theme().primary
+                                })
+                                .child(badge),
+                        )
+                    })
                     .when(!self.preview.expanded && !theater, |el| {
                         el.child(
                             div()
@@ -1872,13 +2172,30 @@ impl TrialWorkspace {
                                     self.text("试压 5s", "Test 5s")
                                 })
                                 .tooltip(self.text(
-                                    "按当前编码与滤镜参数试压 5 秒并调用系统播放器打开（含真实压缩音画质与体积预估）",
-                                    "Encode a 5-second test clip with current settings and open in system player",
+                                    "按当前编码与滤镜参数试压 5 秒并在软件内直接回放（含真实压缩音画质与体积预估）",
+                                    "Encode a 5-second test clip with current settings and play inside FFCraft",
                                 ))
                                 .disabled(self.busy() || self.preview.test_clip_busy)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.run_test_clip(window, cx);
                                 })),
+                            )
+                        })
+                        .when(theater && !is_pdf, |el| {
+                            let ext_path = active_external_path.clone();
+                            el.child(
+                                ui_button::compact_action(
+                                    "trial-preview-open-external-modal",
+                                    Treatment::Secondary,
+                                    cx,
+                                )
+                                .caption()
+                                .label(self.text("外部打开", "External player"))
+                                .tooltip(self.text(
+                                    "用系统默认播放器打开该文件（适合极高码率 4K HDR 片源）",
+                                    "Open in system default player (recommended for extreme 4K HDR sources)",
+                                ))
+                                .on_click(move |_, _, cx| cx.open_with_system(&ext_path)),
                             )
                         })
                     })
@@ -2925,19 +3242,51 @@ impl TrialWorkspace {
                                 .child(info_text.clone()),
                         )
                         .when_some(clip_path, |el, p| {
+                            let p_inapp = p.clone();
+                            let clip_has_audio = info.has_audio && s.audio != core::Audio::Remove;
                             el.child(
-                                ui_button::compact_action(
-                                    if theater {
-                                        "trial-preview-open-clip-modal"
-                                    } else {
-                                        "trial-preview-open-clip"
-                                    },
-                                    Treatment::Secondary,
-                                    cx,
-                                )
-                                .caption()
-                                .label(self.text("播放片段", "Open clip"))
-                                .on_click(move |_, _, cx| cx.open_with_system(&p)),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(Space::TIGHT)
+                                    .child(
+                                        ui_button::compact_action(
+                                            if theater {
+                                                "trial-preview-play-clip-modal"
+                                            } else {
+                                                "trial-preview-play-clip"
+                                            },
+                                            Treatment::Primary,
+                                            cx,
+                                        )
+                                        .caption()
+                                        .label(self.text("软件内回放", "Play in app"))
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_test_clip_in_theater(
+                                                    p_inapp.clone(),
+                                                    5.0,
+                                                    clip_has_audio,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        ui_button::compact_action(
+                                            if theater {
+                                                "trial-preview-open-clip-modal"
+                                            } else {
+                                                "trial-preview-open-clip"
+                                            },
+                                            Treatment::Secondary,
+                                            cx,
+                                        )
+                                        .caption()
+                                        .label(self.text("外部打开", "External"))
+                                        .on_click(move |_, _, cx| cx.open_with_system(&p)),
+                                    ),
                             )
                         }),
                 );

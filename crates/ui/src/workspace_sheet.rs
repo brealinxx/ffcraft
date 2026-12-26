@@ -643,9 +643,14 @@ impl TrialWorkspace {
         if let Some(sheet) = self.sheet.as_mut()
             && sheet.closing_from.is_none()
         {
-            let now = cx.background_executor().now();
-            sheet.closing_from = Some(sheet.opacity(now));
-            sheet.started = now;
+            if sheet.is_preview_theater() {
+                self.on_preview_theater_closed();
+            }
+            if let Some(sheet) = self.sheet.as_mut() {
+                let now = cx.background_executor().now();
+                sheet.closing_from = Some(sheet.opacity(now));
+                sheet.started = now;
+            }
             cx.notify();
         }
     }
@@ -2254,16 +2259,21 @@ impl TrialWorkspace {
         });
         let ai_drag_active =
             is_ai_studio && self.file_drag_seen_at.is_some() && cx.has_active_drag();
+        if ai_drag_active && !cx.reduce_motion() {
+            window.request_animation_frame();
+        }
         let ai_drop_veil = ai_drag_active.then(|| {
             let dark = cx.theme().mode.is_dark();
             let primary = cx.theme().primary;
+            let elapsed = now
+                .saturating_duration_since(self.file_drag_started_at)
+                .as_secs_f32();
             let phase_px = if cx.reduce_motion() {
                 0.0
             } else {
-                now.saturating_duration_since(self.file_drag_started_at)
-                    .as_secs_f32()
-                    * 48.0
+                elapsed * 48.0
             };
+            let ripple_elapsed = if cx.reduce_motion() { 0.0 } else { elapsed };
             div()
                 .absolute()
                 .inset_0()
@@ -2321,9 +2331,69 @@ impl TrialWorkspace {
                         .items_center()
                         .gap(px(6.))
                         .child(
-                            Icon::new(IconName::FolderOpen)
-                                .size(px(26.))
-                                .text_color(primary),
+                            div()
+                                .relative()
+                                .size(px(56.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |bounds, _, window, _| {
+                                            let cx_pt = bounds.center();
+                                            let r = px(26.);
+                                            let turns = ripple_elapsed * 0.38;
+                                            let on_ring = |turn: f32| {
+                                                let angle = turn * std::f32::consts::TAU;
+                                                point(
+                                                    cx_pt.x + r * angle.cos(),
+                                                    cx_pt.y + r * angle.sin(),
+                                                )
+                                            };
+                                            let mut path = gpui_kit::PathBuilder::stroke(px(2.0));
+                                            for dash in 0..8 {
+                                                let from = turns + dash as f32 / 8.;
+                                                path.move_to(on_ring(from));
+                                                path.arc_to(
+                                                    point(r, r),
+                                                    px(0.),
+                                                    false,
+                                                    true,
+                                                    on_ring(from + 0.072),
+                                                );
+                                            }
+                                            if let Ok(built) = path.build() {
+                                                window.paint_path(
+                                                    built,
+                                                    primary.opacity(if dark { 0.85 } else { 0.78 }),
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(44.))
+                                        .rounded_full()
+                                        .bg(primary.opacity(if dark { 0.20 } else { 0.12 }))
+                                        .border_1()
+                                        .border_color(primary.opacity(0.38))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(IconName::FolderOpen)
+                                                .size(px(22.))
+                                                .text_color(if dark {
+                                                    cx.theme().sidebar_primary_foreground
+                                                } else {
+                                                    primary
+                                                }),
+                                        ),
+                                ),
                         )
                         .child(div().panel_heading().child(self.text(
                             "松开即可添加到 FFCraft AI 上下文",
@@ -2340,6 +2410,7 @@ impl TrialWorkspace {
                         ),
                 )
         });
+        let is_preview_theater = sheet.is_preview_theater();
         let popup = div()
             .id("workspace-sheet-popup")
             .occlude()
@@ -2357,6 +2428,48 @@ impl TrialWorkspace {
             .bg(Surface::Sheet.background(cx))
             .shadow_lg()
             .opacity(alpha)
+            .when(is_preview_theater, |el| {
+                el.on_key_down(
+                    cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                        match ev.keystroke.key.as_str() {
+                            "space" => {
+                                this.toggle_preview_playback(window, cx);
+                                cx.stop_propagation();
+                            }
+                            "left" => {
+                                let step = if ev.keystroke.modifiers.shift {
+                                    -5.0
+                                } else {
+                                    -1.0
+                                };
+                                this.step_preview_time(step, window, cx);
+                                cx.stop_propagation();
+                            }
+                            "right" => {
+                                let step = if ev.keystroke.modifiers.shift {
+                                    5.0
+                                } else {
+                                    1.0
+                                };
+                                this.step_preview_time(step, window, cx);
+                                cx.stop_propagation();
+                            }
+                            "m" => {
+                                let next = !this
+                                    .preview
+                                    .audio_muted
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                this.preview
+                                    .audio_muted
+                                    .store(next, std::sync::atomic::Ordering::Relaxed);
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    }),
+                )
+            })
             .when(is_ai_studio, |el| {
                 el.on_drag_move(cx.listener(Self::note_external_file_drag))
                     .on_drop(cx.listener(Self::accept_drop))
@@ -2417,6 +2530,8 @@ impl TrialWorkspace {
             .children(header_row)
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()

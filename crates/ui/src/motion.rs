@@ -137,6 +137,19 @@ pub fn collapse_progress(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<(f32, f32, CollapseMeasure)> {
+    collapse_progress_with_hint(id, open, None, window, cx)
+}
+
+/// Same as [`collapse_progress`], but seeds the initial [`CollapseMeasure`] with `initial_height_hint`
+/// before the first prepaint completes so tall collapsible cards never snap from `0px` to mid-flight
+/// on their very first expansion.
+pub fn collapse_progress_with_hint(
+    id: impl Into<TransitionId>,
+    open: bool,
+    initial_height_hint: Option<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<(f32, f32, CollapseMeasure)> {
     let id: TransitionId = id.into();
     let measure_key: ElementId =
         TransitionId::from((ElementId::from(id.clone()), "collapse-measure")).into();
@@ -144,6 +157,12 @@ pub fn collapse_progress(
         .use_keyed_state(measure_key, cx, |_, _| CollapseMeasure::default())
         .read(cx)
         .clone();
+    if open
+        && measure.get().is_none()
+        && let Some(hint) = initial_height_hint
+    {
+        measure.set(Some(hint));
+    }
     let policy = if open {
         Transition::new(EXPAND).ease(ease_decelerate)
     } else {
@@ -182,8 +201,14 @@ pub fn wrap_collapse(
         let measure = measure.clone();
         canvas(
             move |bounds, window, _| {
-                if measure.replace(Some(bounds.size.height)).is_none() {
-                    window.request_animation_frame();
+                if bounds.size.height > px(1.) {
+                    let prev = measure.replace(Some(bounds.size.height));
+                    let changed = prev.is_none_or(|old| {
+                        (f32::from(old) - f32::from(bounds.size.height)).abs() > 0.5
+                    });
+                    if changed && progress < 0.999 {
+                        window.request_animation_frame();
+                    }
                 }
             },
             |_, _, _, _| {},

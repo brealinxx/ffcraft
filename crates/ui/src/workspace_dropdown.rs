@@ -54,70 +54,82 @@ impl TrialWorkspace {
         )
     }
 
-    pub(super) fn extra_format_control(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let extras = [
+    pub(super) fn media_format_control(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let formats = [
+            (
+                Format::Mp4,
+                self.text(
+                    "MP4 · 通用视频（推荐）",
+                    "MP4 · Universal video (recommended)",
+                ),
+                self.text("MP4 · 通用视频", "MP4 · Video"),
+            ),
+            (
+                Format::Mkv,
+                self.text("MKV · 多轨封装容器", "MKV · Multi-track container"),
+                self.text("MKV · 多轨容器", "MKV · Container"),
+            ),
+            (
+                Format::Webm,
+                self.text("WEBM · 网页轻量化视频", "WEBM · Web optimized video"),
+                self.text("WEBM · 网页视频", "WEBM · Web"),
+            ),
+            (
+                Format::Mov,
+                self.text("MOV · 剪辑兼容视频", "MOV · Editing compatible"),
+                self.text("MOV · 剪辑视频", "MOV · Editing"),
+            ),
             (
                 Format::Avi,
                 self.text("AVI · 传统视频容器", "AVI · Legacy video"),
-                self.text("AVI · 视频", "AVI"),
+                self.text("AVI · 传统视频", "AVI · Legacy"),
             ),
             (
                 Format::Gif,
                 self.text("GIF · 动态图片", "GIF · Animated image"),
-                self.text("GIF · 动图", "GIF"),
+                self.text("GIF · 动态图片", "GIF · Animated"),
             ),
             (
                 Format::M4a,
                 self.text("M4A · 提取 AAC 音频", "M4A · Extract AAC audio"),
-                self.text("M4A · 音频", "M4A"),
+                self.text("M4A · 提取音频", "M4A · Audio"),
             ),
             (
                 Format::Mp3,
                 self.text("MP3 · 提取 MP3 音频", "MP3 · Extract MP3 audio"),
-                self.text("MP3 · 音频", "MP3"),
+                self.text("MP3 · 提取音频", "MP3 · Audio"),
             ),
             (
                 Format::Aac,
                 self.text("AAC · 独立音频流", "AAC · Raw AAC audio"),
-                self.text("AAC · 音频", "AAC"),
+                self.text("AAC · 音频流", "AAC · Audio"),
             ),
             (
                 Format::Wav,
-                self.text("WAV · 无损 PCM 音频", "WAV · Lossless PCM"),
-                self.text("WAV · 无损", "WAV"),
+                self.text("WAV · 无损 PCM 音频", "WAV · Lossless PCM audio"),
+                self.text("WAV · 无损音频", "WAV · Lossless"),
             ),
             (
                 Format::Flac,
-                self.text("FLAC · 无损压缩音频", "FLAC · Lossless FLAC"),
-                self.text("FLAC · 无损", "FLAC"),
+                self.text("FLAC · 无损压缩音频", "FLAC · Lossless FLAC audio"),
+                self.text("FLAC · 无损音频", "FLAC · Lossless"),
             ),
             (
                 Format::Ogg,
                 self.text("OGG · Vorbis 音频", "OGG · Vorbis audio"),
-                self.text("OGG · 音频", "OGG"),
+                self.text("OGG · 音频", "OGG · Audio"),
             ),
         ];
         let current = self.current().format;
-        let matched = extras.iter().position(|(f, _, _)| *f == current);
-        let mut titles = vec![
-            self.text(
-                "更多格式（AVI / GIF / 提取音频）",
-                "More (AVI / GIF / Audio)",
-            )
-            .to_owned(),
-        ];
-        titles.extend(extras.iter().map(|(_, label, _)| (*label).to_owned()));
-        let selected = matched.map_or(0, |i| i + 1);
-        let trigger_text = matched.map_or_else(
-            || {
-                self.text("AVI / GIF / 提取音频", "AVI / GIF / Audio")
-                    .to_owned()
-            },
-            |i| extras[i].2.to_owned(),
-        );
+        let selected = formats
+            .iter()
+            .position(|(f, _, _)| *f == current)
+            .unwrap_or(0);
+        let titles = formats.iter().map(|(_, l, _)| (*l).to_owned()).collect();
+        let trigger_text = formats[selected].2.to_owned();
         self.dropdown_inner(
-            "trial-extra-format",
-            self.text("更多输出格式", "More output formats"),
+            "trial-media-format",
+            self.text("输出格式", "Output format"),
             titles,
             Some(trigger_text),
             selected,
@@ -125,55 +137,86 @@ impl TrialWorkspace {
             window,
             cx,
             move |this, index, window, cx| {
-                if index > 0
-                    && let Some((format, _, _)) = extras.get(index - 1)
-                {
+                if let Some((format, _, _)) = formats.get(index) {
                     this.change_format(*format, window, cx);
                 }
             },
         )
     }
 
-    pub(super) fn extra_audio_format_control(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let extras = [
+    pub(super) fn image_format_control(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let formats = [
             (
-                Format::Opus,
-                self.text("OPUS · 高效游戏/语音音频", "OPUS · High-efficiency Opus"),
-                self.text("OPUS · 音频", "OPUS"),
+                Format::Jpeg,
+                self.text("JPG · 通用照片（高兼容）", "JPG · Standard photo"),
+                self.text("JPG · 通用照片", "JPG · Photo"),
             ),
             (
-                Format::Aac,
-                self.text("AAC · 独立音频流", "AAC · Raw AAC audio"),
-                self.text("AAC · 音频", "AAC"),
+                Format::Png,
+                self.text("PNG · 无损透明图像", "PNG · Lossless with alpha"),
+                self.text("PNG · 无损透明", "PNG · Lossless"),
             ),
             (
-                Format::Ogg,
-                self.text("OGG · Vorbis 音频", "OGG · Vorbis audio"),
-                self.text("OGG · 音频", "OGG"),
+                Format::Webp,
+                self.text("WEBP · 现代轻量化网页图", "WEBP · Modern web image"),
+                self.text("WEBP · 现代轻量", "WEBP · Web"),
+            ),
+            (
+                Format::Avif,
+                self.text("AVIF · 次世代高压缩率", "AVIF · Next-gen high compression"),
+                self.text("AVIF · 高压缩", "AVIF · Next-gen"),
+            ),
+            (
+                Format::Ico,
+                self.text("ICO · Windows 多尺寸图标", "ICO · Windows icon pack"),
+                self.text("ICO · Windows 图标", "ICO · Icon"),
+            ),
+            (
+                Format::Icns,
+                self.text("ICNS · Apple 应用图标集", "ICNS · Apple iconset"),
+                self.text("ICNS · Apple 图标", "ICNS · Iconset"),
+            ),
+            (
+                Format::Bmp,
+                self.text("BMP · 未压缩位图", "BMP · Uncompressed bitmap"),
+                self.text("BMP · 位图", "BMP · Bitmap"),
+            ),
+            (
+                Format::Tiff,
+                self.text("TIFF · 印刷与无损归档", "TIFF · Print & archive"),
+                self.text("TIFF · 印刷归档", "TIFF · Archive"),
+            ),
+            (
+                Format::Tga,
+                self.text("TGA · 游戏与影视贴图", "TGA · Texture bitmap"),
+                self.text("TGA · 贴图", "TGA · Texture"),
+            ),
+            (
+                Format::Qoi,
+                self.text("QOI · 极速无损格式", "QOI · Fast lossless"),
+                self.text("QOI · 极速无损", "QOI · Lossless"),
+            ),
+            (
+                Format::Dds,
+                self.text("DDS · DirectX GPU 压缩纹理", "DDS · DirectX GPU texture"),
+                self.text("DDS · GPU 纹理", "DDS · GPU"),
+            ),
+            (
+                Format::Ktx2,
+                self.text("KTX2 · Khronos GPU 纹理容器", "KTX2 · Khronos GPU texture"),
+                self.text("KTX2 · GPU 纹理", "KTX2 · GPU"),
             ),
         ];
         let current = self.current().format;
-        let matched = extras.iter().position(|(f, _, _)| *f == current);
-        let mut titles = vec![
-            self.text(
-                "更多音频格式（OPUS / AAC / OGG）",
-                "More audio (OPUS / AAC / OGG)",
-            )
-            .to_owned(),
-        ];
-        titles.extend(extras.iter().map(|(_, label, _)| (*label).to_owned()));
-        let selected = matched.map_or(0, |i| i + 1);
-        let trigger_text = matched.map_or_else(
-            || self.text("OPUS / AAC / OGG", "OPUS / AAC / OGG").to_owned(),
-            |i| extras[i].2.to_owned(),
-        );
+        let selected = formats
+            .iter()
+            .position(|(f, _, _)| *f == current)
+            .unwrap_or(0);
+        let titles = formats.iter().map(|(_, l, _)| (*l).to_owned()).collect();
+        let trigger_text = formats[selected].2.to_owned();
         self.dropdown_inner(
-            "trial-extra-audio-format",
-            self.text("更多音频格式", "More audio formats"),
+            "trial-image-format",
+            self.text("输出格式", "Output format"),
             titles,
             Some(trigger_text),
             selected,
@@ -181,9 +224,72 @@ impl TrialWorkspace {
             window,
             cx,
             move |this, index, window, cx| {
-                if index > 0
-                    && let Some((format, _, _)) = extras.get(index - 1)
-                {
+                if let Some((format, _, _)) = formats.get(index) {
+                    this.change_format(*format, window, cx);
+                }
+            },
+        )
+    }
+
+    pub(super) fn audio_format_control(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let formats = [
+            (
+                Format::M4a,
+                self.text(
+                    "M4A · AAC 高效音质（推荐）",
+                    "M4A · AAC audio (recommended)",
+                ),
+                self.text("M4A · AAC 音频", "M4A · AAC"),
+            ),
+            (
+                Format::Mp3,
+                self.text("MP3 · 全平台通用兼容", "MP3 · Universal compatibility"),
+                self.text("MP3 · 通用音频", "MP3 · Universal"),
+            ),
+            (
+                Format::Wav,
+                self.text("WAV · 无损 PCM 音频", "WAV · Lossless PCM"),
+                self.text("WAV · 无损 PCM", "WAV · Lossless"),
+            ),
+            (
+                Format::Flac,
+                self.text("FLAC · 无损压缩归档", "FLAC · Lossless compressed"),
+                self.text("FLAC · 无损压缩", "FLAC · Lossless"),
+            ),
+            (
+                Format::Opus,
+                self.text("OPUS · 语音与游戏高效率", "OPUS · High-efficiency Opus"),
+                self.text("OPUS · 高效音频", "OPUS"),
+            ),
+            (
+                Format::Aac,
+                self.text("AAC · 独立音频流", "AAC · Raw AAC stream"),
+                self.text("AAC · 音频流", "AAC"),
+            ),
+            (
+                Format::Ogg,
+                self.text("OGG · Vorbis 开源音频", "OGG · Vorbis audio"),
+                self.text("OGG · Vorbis", "OGG"),
+            ),
+        ];
+        let current = self.current().format;
+        let selected = formats
+            .iter()
+            .position(|(f, _, _)| *f == current)
+            .unwrap_or(0);
+        let titles = formats.iter().map(|(_, l, _)| (*l).to_owned()).collect();
+        let trigger_text = formats[selected].2.to_owned();
+        self.dropdown_inner(
+            "trial-audio-format",
+            self.text("输出格式", "Output format"),
+            titles,
+            Some(trigger_text),
+            selected,
+            self.busy(),
+            window,
+            cx,
+            move |this, index, window, cx| {
+                if let Some((format, _, _)) = formats.get(index) {
                     this.change_format(*format, window, cx);
                 }
             },
@@ -312,42 +418,31 @@ impl TrialWorkspace {
 
     pub(super) fn audio_control(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let choices = [Audio::Transcode, Audio::Copy, Audio::Remove];
-        div()
-            .flex()
-            .flex_col()
-            .gap(Space::TIGHT)
-            .child(
-                div()
-                    .caption()
-                    .child(self.text("音频处理", "Audio handling")),
-            )
-            .child(
-                self.dropdown(
-                    "trial-audio-mode",
-                    self.text("音频处理", "Audio handling"),
-                    vec![
-                        self.text("转码", "Encode").to_owned(),
-                        self.text("复制原音轨", "Copy source track").to_owned(),
-                        self.text("移除音轨", "Remove audio").to_owned(),
-                    ],
-                    choices
-                        .iter()
-                        .position(|v| *v == self.current().audio)
-                        .unwrap_or(0),
-                    self.busy(),
-                    window,
-                    cx,
-                    move |this, index, _, cx| {
-                        if this.busy() {
-                            return;
-                        }
-                        this.apply_editor(cx);
-                        if this.editor_error.is_none() {
-                            this.current_mut().audio = choices[index];
-                        }
-                    },
-                ),
-            )
+        self.dropdown(
+            "trial-audio-mode",
+            self.text("音频处理", "Audio handling"),
+            vec![
+                self.text("重新编码", "Encode").to_owned(),
+                self.text("复制原音轨", "Copy source track").to_owned(),
+                self.text("移除音轨", "Remove audio").to_owned(),
+            ],
+            choices
+                .iter()
+                .position(|v| *v == self.current().audio)
+                .unwrap_or(0),
+            self.busy(),
+            window,
+            cx,
+            move |this, index, _, cx| {
+                if this.busy() {
+                    return;
+                }
+                this.apply_editor(cx);
+                if this.editor_error.is_none() {
+                    this.current_mut().audio = choices[index];
+                }
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -368,7 +463,7 @@ impl TrialWorkspace {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dropdown_inner(
+    pub(super) fn dropdown_inner(
         &self,
         id: &'static str,
         label: &'static str,
@@ -498,23 +593,28 @@ impl TrialWorkspace {
             } else {
                 px(6. * (1. - reveal))
             };
+            let viewport_w = window.viewport_size().width;
+            let menu_width = trigger
+                .size
+                .width
+                .max(px(204.))
+                .min((viewport_w - px(24.)).max(px(120.)));
+            let menu_left = trigger
+                .left()
+                .min((viewport_w - menu_width - px(10.)).max(px(10.)))
+                .max(px(10.));
             let (anchor, origin) = if upwards {
                 (
                     gpui_kit::Anchor::BottomLeft,
-                    point(trigger.left(), trigger.top() - gap + slide_offset),
+                    point(menu_left, trigger.top() - gap + slide_offset),
                 )
             } else {
                 (
                     gpui_kit::Anchor::TopLeft,
-                    point(trigger.left(), trigger.bottom() + gap - slide_offset),
+                    point(menu_left, trigger.bottom() + gap - slide_offset),
                 )
             };
             let menu_alpha = (reveal * 1.45).clamp(0., 1.);
-            let menu_width = trigger
-                .size
-                .width
-                .max(px(196.))
-                .min((window.viewport_size().width - px(24.)).max(px(120.)));
             let mut menu = div()
                 .id((id, 1usize))
                 .role(Role::ListBox)

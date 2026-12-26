@@ -1018,16 +1018,16 @@ impl TrialWorkspace {
         cx: &App,
     ) -> Div {
         let dark = cx.theme().mode.is_dark();
-        // Precision Studio tonal card surface on top of the right Main Workbench canvas.
+        // Precision Studio tonal card surface on top of the right Parameters Inspector (`Surface::Files`).
         let fill = if dark {
-            gpui_kit::Hsla::from(gpui_kit::rgb(0x20242c))
+            gpui_kit::Hsla::from(gpui_kit::rgb(0x232833))
         } else {
-            gpui_kit::Hsla::from(gpui_kit::rgb(0xf6f8fc))
+            gpui_kit::Hsla::from(gpui_kit::rgb(0xf7f9fc))
         };
         let border = if modified {
             cx.theme().primary.opacity(if dark { 0.42 } else { 0.34 })
         } else {
-            cx.theme().border.opacity(if dark { 0.65 } else { 0.68 })
+            cx.theme().border.opacity(if dark { 0.68 } else { 0.72 })
         };
         div()
             .flex()
@@ -1085,14 +1085,14 @@ impl TrialWorkspace {
         let expanded = self.is_section_expanded(key);
         let dark = cx.theme().mode.is_dark();
         let fill = if dark {
-            gpui_kit::white().opacity(0.032)
+            gpui_kit::Hsla::from(gpui_kit::rgb(0x222631))
         } else {
-            gpui_kit::Hsla::from(gpui_kit::rgb(0xf4f6fa))
+            gpui_kit::Hsla::from(gpui_kit::rgb(0xf7f9fc))
         };
         let border = if modified {
-            cx.theme().primary.opacity(if dark { 0.34 } else { 0.28 })
+            cx.theme().primary.opacity(if dark { 0.38 } else { 0.30 })
         } else {
-            cx.theme().border.opacity(if dark { 0.55 } else { 0.62 })
+            cx.theme().border.opacity(if dark { 0.62 } else { 0.68 })
         };
         let chev_t = motion::value_asymmetric(
             ("sec-chev", key),
@@ -1199,6 +1199,54 @@ impl TrialWorkspace {
             ));
         }
         card
+    }
+
+    /// Compact inline Key-Value inspector row (left muted label, right flexible control).
+    fn kv_row(&self, label: &'static str, control: impl IntoElement, cx: &App) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(Space::CONTROL)
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .w(px(86.))
+                    .flex_none()
+                    .caption()
+                    .truncate()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .child(div().flex_1().min_w_0().child(control))
+    }
+
+    /// Compact inline Key-Value inspector row with hover parameter help on the left label.
+    fn kv_row_help(
+        &self,
+        label: &'static str,
+        help_title: &'static str,
+        help_body: (&'static str, &'static str),
+        control: impl IntoElement,
+        cx: &Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(Space::CONTROL)
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .w(px(86.))
+                    .flex_none()
+                    .caption()
+                    .truncate()
+                    .text_color(cx.theme().muted_foreground)
+                    .parameter_help(help_title, help_body, cx)
+                    .child(label),
+            )
+            .child(div().flex_1().min_w_0().child(control))
     }
 
     fn compact_field(
@@ -1434,16 +1482,27 @@ impl TrialWorkspace {
             sec = sec.child(fps_card);
         }
         let rotations = [
-            (core::Rotation::None, "0°"),
-            (core::Rotation::Rotate90, "90°"),
-            (core::Rotation::Rotate180, "180°"),
-            (core::Rotation::Rotate270, "270°"),
+            (
+                core::Rotation::None,
+                self.text("0° · 原始方向", "0° · Original"),
+            ),
+            (
+                core::Rotation::Rotate90,
+                self.text("90° · 顺时针", "90° · Clockwise"),
+            ),
+            (
+                core::Rotation::Rotate180,
+                self.text("180° · 倒置", "180° · Upside down"),
+            ),
+            (
+                core::Rotation::Rotate270,
+                self.text("270° · 逆时针", "270° · Counter-CW"),
+            ),
         ];
-        let rot_items = rotations
-            .into_iter()
-            .enumerate()
-            .map(|(i, (r, label))| (r, ui_button::button(("rot", i)).label(label)))
-            .collect();
+        let rot_idx = rotations
+            .iter()
+            .position(|(r, _)| *r == s.rotation)
+            .unwrap_or(0);
         sec = sec
             .child(
                 self.param_card_resettable(
@@ -1458,16 +1517,24 @@ impl TrialWorkspace {
                     },
                     cx,
                 )
-                .child(self.draggable_segments(
-                    ("trial-rotation", 4),
-                    rot_items,
-                    s.rotation,
-                    window,
+                .child(self.kv_row(
+                    self.text("旋转角度", "Rotation"),
+                    self.dropdown(
+                        "trial-rotation",
+                        self.text("旋转角度", "Rotation"),
+                        rotations.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                        rot_idx,
+                        self.busy(),
+                        window,
+                        cx,
+                        move |this, idx, _, cx| {
+                            if let Some((rot, _)) = rotations.get(idx) {
+                                this.current_mut().rotation = *rot;
+                                cx.notify();
+                            }
+                        },
+                    ),
                     cx,
-                    |this, rot, _, cx| {
-                        this.current_mut().rotation = rot;
-                        cx.notify();
-                    },
                 ))
                 .child(
                     div()
@@ -1565,26 +1632,49 @@ impl TrialWorkspace {
             );
         if !for_image {
             let ratios = [
-                (core::AspectRatio::Original, self.text("原比例", "Orig")),
-                (core::AspectRatio::Ratio16x9, "16:9"),
-                (core::AspectRatio::Ratio9x16, "9:16"),
-                (core::AspectRatio::Ratio1x1, "1:1"),
-                (core::AspectRatio::Ratio4x3, "4:3"),
+                (
+                    core::AspectRatio::Original,
+                    self.text("原始比例", "Original ratio"),
+                ),
+                (
+                    core::AspectRatio::Ratio16x9,
+                    self.text("16:9 · 宽屏横版", "16:9 · Widescreen"),
+                ),
+                (
+                    core::AspectRatio::Ratio9x16,
+                    self.text("9:16 · 短视频竖版", "9:16 · Vertical"),
+                ),
+                (
+                    core::AspectRatio::Ratio1x1,
+                    self.text("1:1 · 方形画幅", "1:1 · Square"),
+                ),
+                (
+                    core::AspectRatio::Ratio4x3,
+                    self.text("4:3 · 经典画幅", "4:3 · Classic"),
+                ),
             ];
             let fit_modes = [
                 (
                     core::AspectFitMode::PadBlur,
-                    self.text("模糊背景", "Blur pad"),
+                    self.text("模糊背景填充", "Blur background pad"),
                 ),
                 (
                     core::AspectFitMode::PadBlack,
-                    self.text("黑边填充", "Black pad"),
+                    self.text("纯黑边填充", "Black bars pad"),
                 ),
                 (
                     core::AspectFitMode::CropCenter,
-                    self.text("居中裁切", "Center crop"),
+                    self.text("居中裁切铺满", "Center crop fill"),
                 ),
             ];
+            let ratio_idx = ratios
+                .iter()
+                .position(|(v, _)| *v == s.aspect_ratio)
+                .unwrap_or(0);
+            let fit_idx = fit_modes
+                .iter()
+                .position(|(v, _)| *v == s.aspect_fit_mode)
+                .unwrap_or(0);
             let mut aspect_card = self
                 .param_card_resettable(
                     self.text("画幅比例与横竖屏适配", "Aspect ratio & framing"),
@@ -1597,41 +1687,47 @@ impl TrialWorkspace {
                     },
                     cx,
                 )
-                .child(
-                    self.draggable_segments(
-                        ("trial-aspect-ratio", ratios.len()),
-                        ratios
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (v, l))| (v, ui_button::button(("ar", i)).label(l)))
-                            .collect(),
-                        s.aspect_ratio,
+                .child(self.kv_row(
+                    self.text("画幅比例", "Aspect ratio"),
+                    self.dropdown(
+                        "trial-aspect-ratio",
+                        self.text("画幅比例", "Aspect ratio"),
+                        ratios.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                        ratio_idx,
+                        self.busy(),
                         window,
                         cx,
-                        |this, v, _, cx| {
-                            this.current_mut().aspect_ratio = v;
-                            cx.notify();
+                        move |this, idx, _, cx| {
+                            if let Some((v, _)) = ratios.get(idx) {
+                                this.current_mut().aspect_ratio = *v;
+                                cx.notify();
+                            }
                         },
                     ),
-                );
+                    cx,
+                ));
             let aspect_fit_open = s.aspect_ratio != core::AspectRatio::Original;
             if let Some((progress, alpha, measure)) =
                 motion::collapse_progress("trial-aspect-fit-collapse", aspect_fit_open, window, cx)
             {
-                let fit_el = self.draggable_segments(
-                    ("trial-aspect-fit", fit_modes.len()),
-                    fit_modes
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (v, l))| (v, ui_button::button(("afit", i)).label(l)))
-                        .collect(),
-                    s.aspect_fit_mode,
-                    window,
+                let fit_el = self.kv_row(
+                    self.text("填充方式", "Fit mode"),
+                    self.dropdown(
+                        "trial-aspect-fit",
+                        self.text("填充方式", "Fit mode"),
+                        fit_modes.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                        fit_idx,
+                        self.busy(),
+                        window,
+                        cx,
+                        move |this, idx, _, cx| {
+                            if let Some((v, _)) = fit_modes.get(idx) {
+                                this.current_mut().aspect_fit_mode = *v;
+                                cx.notify();
+                            }
+                        },
+                    ),
                     cx,
-                    |this, v, _, cx| {
-                        this.current_mut().aspect_fit_mode = v;
-                        cx.notify();
-                    },
                 );
                 aspect_card = aspect_card.child(motion::wrap_collapse(
                     aspect_fit_open,
@@ -1694,99 +1790,76 @@ impl TrialWorkspace {
                     cx,
                 )
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(Space::TIGHT)
-                        .child(
-                            div()
-                                .caption()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(self.text("去隔行 (Deinterlace)", "Deinterlace")),
-                        )
-                        .child(
-                            self.draggable_segments(
-                                ("trial-deinterlace", 4),
-                                deint
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (v, l))| {
-                                        (v, ui_button::button(("deint", i)).label(l))
-                                    })
-                                    .collect(),
-                                s.deinterlace,
-                                window,
-                                cx,
-                                |this, v, _, cx| {
-                                    this.current_mut().deinterlace = v;
+                    self.kv_row(
+                        self.text("去隔行", "Deinterlace"),
+                        self.dropdown(
+                            "trial-deinterlace",
+                            self.text("去隔行 (Deinterlace)", "Deinterlace"),
+                            deint.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                            deint
+                                .iter()
+                                .position(|(v, _)| *v == s.deinterlace)
+                                .unwrap_or(0),
+                            self.busy(),
+                            window,
+                            cx,
+                            move |this, idx, _, cx| {
+                                if let Some((v, _)) = deint.get(idx) {
+                                    this.current_mut().deinterlace = *v;
                                     cx.notify();
-                                },
-                            ),
+                                }
+                            },
                         ),
+                        cx,
+                    ),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(Space::TIGHT)
-                        .child(
-                            div()
-                                .caption()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(self.text("降噪 (hqdn3d)", "Denoise (hqdn3d)")),
-                        )
-                        .child(
-                            self.draggable_segments(
-                                ("trial-denoise", 4),
-                                denoise
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (v, l))| {
-                                        (v, ui_button::button(("denoise", i)).label(l))
-                                    })
-                                    .collect(),
-                                s.denoise,
-                                window,
-                                cx,
-                                |this, v, _, cx| {
-                                    this.current_mut().denoise = v;
+                    self.kv_row(
+                        self.text("画面降噪", "Denoise"),
+                        self.dropdown(
+                            "trial-denoise",
+                            self.text("降噪 (hqdn3d)", "Denoise (hqdn3d)"),
+                            denoise.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                            denoise
+                                .iter()
+                                .position(|(v, _)| *v == s.denoise)
+                                .unwrap_or(0),
+                            self.busy(),
+                            window,
+                            cx,
+                            move |this, idx, _, cx| {
+                                if let Some((v, _)) = denoise.get(idx) {
+                                    this.current_mut().denoise = *v;
                                     cx.notify();
-                                },
-                            ),
+                                }
+                            },
                         ),
+                        cx,
+                    ),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(Space::TIGHT)
-                        .child(
-                            div()
-                                .caption()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    self.text("锐化 (Unsharp / CAS)", "Sharpen (Unsharp / CAS)"),
-                                ),
-                        )
-                        .child(
-                            self.draggable_segments(
-                                ("trial-sharpen", 4),
-                                sharpen
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (v, l))| {
-                                        (v, ui_button::button(("sharpen", i)).label(l))
-                                    })
-                                    .collect(),
-                                s.sharpen,
-                                window,
-                                cx,
-                                |this, v, _, cx| {
-                                    this.current_mut().sharpen = v;
+                    self.kv_row(
+                        self.text("画面锐化", "Sharpen"),
+                        self.dropdown(
+                            "trial-sharpen",
+                            self.text("锐化 (Unsharp / CAS)", "Sharpen (Unsharp / CAS)"),
+                            sharpen.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                            sharpen
+                                .iter()
+                                .position(|(v, _)| *v == s.sharpen)
+                                .unwrap_or(0),
+                            self.busy(),
+                            window,
+                            cx,
+                            move |this, idx, _, cx| {
+                                if let Some((v, _)) = sharpen.get(idx) {
+                                    this.current_mut().sharpen = *v;
                                     cx.notify();
-                                },
-                            ),
+                                }
+                            },
                         ),
+                        cx,
+                    ),
                 )
                 .child(
                     div()
@@ -1968,80 +2041,80 @@ impl TrialWorkspace {
                         .iter()
                         .min_by_key(|(v, _)| v.abs_diff(s.watermark_scale_percent))
                         .map_or(15, |(v, _)| *v);
+                    let pos_idx = positions
+                        .iter()
+                        .position(|(v, _)| *v == s.watermark_position)
+                        .unwrap_or(1);
+                    let op_idx = opacities
+                        .iter()
+                        .position(|(v, _)| *v == snapped_op)
+                        .unwrap_or(2);
+                    let sc_idx = scales
+                        .iter()
+                        .position(|(v, _)| *v == snapped_scale)
+                        .unwrap_or(1);
                     let wm_controls = div()
                         .flex()
                         .flex_col()
                         .gap(Space::CONTROL)
-                        .child(
-                            self.draggable_segments(
-                                ("trial-wm-pos", 5),
-                                positions
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (v, l))| {
-                                        (v, ui_button::button(("wm-pos", i)).label(l))
-                                    })
-                                    .collect(),
-                                s.watermark_position,
+                        .child(self.kv_row(
+                            self.text("水印位置", "Position"),
+                            self.dropdown(
+                                "trial-wm-pos",
+                                self.text("水印位置", "Watermark position"),
+                                positions.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                pos_idx,
+                                self.busy(),
                                 window,
                                 cx,
-                                |this, v, _, cx| {
-                                    this.current_mut().watermark_position = v;
-                                    cx.notify();
+                                move |this, idx, _, cx| {
+                                    if let Some((v, _)) = positions.get(idx) {
+                                        this.current_mut().watermark_position = *v;
+                                        cx.notify();
+                                    }
                                 },
                             ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(Space::TIGHT)
-                                .child(
-                                    div()
-                                        .caption()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(self.text("透明度 / 宽度比例", "Opacity / Scale")),
-                                )
-                                .child(
-                                    self.draggable_segments(
-                                        ("trial-wm-op", 4),
-                                        opacities
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, (v, l))| {
-                                                (v, ui_button::button(("wm-op", i)).label(l))
-                                            })
-                                            .collect(),
-                                        snapped_op,
-                                        window,
-                                        cx,
-                                        |this, v, _, cx| {
-                                            this.current_mut().watermark_opacity =
-                                                f32::from(v) / 100.0;
-                                            cx.notify();
-                                        },
-                                    ),
-                                )
-                                .child(
-                                    self.draggable_segments(
-                                        ("trial-wm-scale", 4),
-                                        scales
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, (v, l))| {
-                                                (v, ui_button::button(("wm-sc", i)).label(l))
-                                            })
-                                            .collect(),
-                                        snapped_scale,
-                                        window,
-                                        cx,
-                                        |this, v, _, cx| {
-                                            this.current_mut().watermark_scale_percent = v;
-                                            cx.notify();
-                                        },
-                                    ),
-                                ),
-                        );
+                            cx,
+                        ))
+                        .child(self.kv_row(
+                            self.text("不透明度", "Opacity"),
+                            self.dropdown(
+                                "trial-wm-op",
+                                self.text("水印不透明度", "Watermark opacity"),
+                                opacities.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                op_idx,
+                                self.busy(),
+                                window,
+                                cx,
+                                move |this, idx, _, cx| {
+                                    if let Some((v, _)) = opacities.get(idx) {
+                                        this.current_mut().watermark_opacity =
+                                            f32::from(*v) / 100.0;
+                                        cx.notify();
+                                    }
+                                },
+                            ),
+                            cx,
+                        ))
+                        .child(self.kv_row(
+                            self.text("宽度比例", "Scale"),
+                            self.dropdown(
+                                "trial-wm-scale",
+                                self.text("水印宽度比例", "Watermark scale"),
+                                scales.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                sc_idx,
+                                self.busy(),
+                                window,
+                                cx,
+                                move |this, idx, _, cx| {
+                                    if let Some((v, _)) = scales.get(idx) {
+                                        this.current_mut().watermark_scale_percent = *v;
+                                        cx.notify();
+                                    }
+                                },
+                            ),
+                            cx,
+                        ));
                     wm_card = wm_card.child(motion::wrap_collapse(
                         has_wm,
                         progress,
@@ -2081,42 +2154,16 @@ impl TrialWorkspace {
                     },
                     cx,
                 )
-                .child(
-                    div()
-                        .flex()
-                        .gap(Space::CONTROL)
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(Space::TIGHT)
-                                .child(
-                                    div()
-                                        .caption()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(self.text("速度 / 压缩率", "Speed preset")),
-                                )
-                                .child(self.encoder_preset_control(window, cx)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(Space::TIGHT)
-                                .child(
-                                    div()
-                                        .caption()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(self.text("画质调优 (Tune)", "Encoder tune")),
-                                )
-                                .child(self.encoder_tune_control(window, cx)),
-                        ),
-                )
+                .child(self.kv_row(
+                    self.text("编码速度", "Speed preset"),
+                    self.encoder_preset_control(window, cx),
+                    cx,
+                ))
+                .child(self.kv_row(
+                    self.text("画质调优", "Encoder tune"),
+                    self.encoder_tune_control(window, cx),
+                    cx,
+                ))
                 .child(
                     div()
                         .child(checkbox(
@@ -2198,9 +2245,11 @@ impl TrialWorkspace {
         if !audio_only {
             let mut track_card = self
                 .param_card(self.text("音频轨道", "Audio track"), cx)
-                .child(self.audio_control(window, cx).parameter_help(
+                .child(self.kv_row_help(
+                    self.text("音频处理", "Audio mode"),
                     self.text("音频处理", "Audio handling"),
                     parameter_help::AUDIO_HANDLING,
+                    self.audio_control(window, cx),
                     cx,
                 ));
             let show_tracks = s.audio != Audio::Remove;
@@ -2284,35 +2333,30 @@ impl TrialWorkspace {
                 } else {
                     s.audio_bit_depth
                 };
-                quality_card = quality_card.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(Space::TIGHT)
-                        .child(
-                            div()
-                                .caption()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(self.text("采样位深 (PCM / FLAC)", "Sample bit depth")),
-                        )
-                        .child(
-                            self.draggable_segments(
-                                ("trial-audio-bitdepth", depths.len()),
-                                depths
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (d, l))| (d, ui_button::button(("abd", i)).label(l)))
-                                    .collect(),
-                                cur_depth,
-                                window,
-                                cx,
-                                |this, d, _, cx| {
-                                    this.current_mut().audio_bit_depth = d;
-                                    cx.notify();
-                                },
-                            ),
-                        ),
-                );
+                let cur_depth_idx = depths
+                    .iter()
+                    .position(|(d, _)| *d == cur_depth)
+                    .unwrap_or(0);
+                let depth_values: Vec<_> = depths.iter().map(|(d, _)| *d).collect();
+                quality_card = quality_card.child(self.kv_row(
+                    self.text("采样位深", "Bit depth"),
+                    self.dropdown(
+                        "trial-audio-bitdepth",
+                        self.text("采样位深 (PCM / FLAC)", "Sample bit depth"),
+                        depths.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                        cur_depth_idx,
+                        self.busy(),
+                        window,
+                        cx,
+                        move |this, idx, _, cx| {
+                            if let Some(d) = depth_values.get(idx) {
+                                this.current_mut().audio_bit_depth = *d;
+                                cx.notify();
+                            }
+                        },
+                    ),
+                    cx,
+                ));
             }
             if !matches!(
                 s.format,
@@ -2334,17 +2378,9 @@ impl TrialWorkspace {
                     .iter()
                     .position(|(c, _)| *c == s.audio_codec)
                     .unwrap_or(0);
-                let codec_block = div()
-                    .flex()
-                    .flex_col()
-                    .gap(Space::TIGHT)
-                    .child(
-                        div()
-                            .caption()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.text("编码器", "Codec")),
-                    )
-                    .child(self.dropdown(
+                let codec_block = self.kv_row(
+                    self.text("音频编码", "Audio codec"),
+                    self.dropdown(
                         "trial-audio-codec",
                         self.text("音频编码器", "Audio codec"),
                         codecs.iter().map(|(_, l)| (*l).to_owned()).collect(),
@@ -2356,7 +2392,9 @@ impl TrialWorkspace {
                             this.current_mut().audio_codec = codecs[idx].0;
                             cx.notify();
                         },
-                    ));
+                    ),
+                    cx,
+                );
                 if audio_only {
                     adv_audio_body = adv_audio_body.child(codec_block);
                 } else {
@@ -2416,60 +2454,52 @@ impl TrialWorkspace {
                 (48000, "48k"),
                 (96000, "96k"),
             ];
-            let mix_block = div()
-                .flex()
-                .flex_col()
-                .gap(Space::TIGHT)
-                .child(
-                    div()
-                        .caption()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(self.text("声道混音", "Mixdown")),
-                )
-                .child(
-                    self.draggable_segments(
-                        ("trial-audio-mixdown", 4),
-                        mixdowns
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (v, l))| (v, ui_button::button(("mix", i)).label(l)))
-                            .collect(),
-                        s.audio_mixdown,
-                        window,
-                        cx,
-                        |this, v, _, cx| {
-                            this.current_mut().audio_mixdown = v;
+            let mix_idx = mixdowns
+                .iter()
+                .position(|(v, _)| *v == s.audio_mixdown)
+                .unwrap_or(0);
+            let rate_idx = rates
+                .iter()
+                .position(|(v, _)| *v == s.audio_sample_rate)
+                .unwrap_or(0);
+            let mix_block = self.kv_row(
+                self.text("声道混音", "Mixdown"),
+                self.dropdown(
+                    "trial-audio-mixdown",
+                    self.text("声道混音", "Mixdown"),
+                    mixdowns.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                    mix_idx,
+                    self.busy(),
+                    window,
+                    cx,
+                    move |this, idx, _, cx| {
+                        if let Some((v, _)) = mixdowns.get(idx) {
+                            this.current_mut().audio_mixdown = *v;
                             cx.notify();
-                        },
-                    ),
-                );
-            let rate_block = div()
-                .flex()
-                .flex_col()
-                .gap(Space::TIGHT)
-                .child(
-                    div()
-                        .caption()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(self.text("采样率 (Hz)", "Sample rate")),
-                )
-                .child(
-                    self.draggable_segments(
-                        ("trial-audio-rate", 4),
-                        rates
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (v, l))| (v, ui_button::button(("sr", i)).label(l)))
-                            .collect(),
-                        s.audio_sample_rate,
-                        window,
-                        cx,
-                        |this, v, _, cx| {
-                            this.current_mut().audio_sample_rate = v;
+                        }
+                    },
+                ),
+                cx,
+            );
+            let rate_block = self.kv_row(
+                self.text("采样率", "Sample rate"),
+                self.dropdown(
+                    "trial-audio-rate",
+                    self.text("采样率 (Hz)", "Sample rate"),
+                    rates.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                    rate_idx,
+                    self.busy(),
+                    window,
+                    cx,
+                    move |this, idx, _, cx| {
+                        if let Some((v, _)) = rates.get(idx) {
+                            this.current_mut().audio_sample_rate = *v;
                             cx.notify();
-                        },
-                    ),
-                );
+                        }
+                    },
+                ),
+                cx,
+            );
             if audio_only {
                 adv_audio_body = adv_audio_body.child(mix_block).child(rate_block);
                 let adv_mod = s.audio_codec != core::AudioCodec::Auto
@@ -2622,38 +2652,31 @@ impl TrialWorkspace {
                         }),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(Space::TIGHT)
-                        .child(
-                            div()
-                                .caption()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(self.text("首尾淡入 / 淡出时长", "Fade in / out duration")),
-                        )
-                        .child(
-                            self.draggable_segments(
-                                ("trial-audio-fade", 4),
-                                fade_choices
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (v, l))| {
-                                        (v, ui_button::button(("afade", i)).label(l))
-                                    })
-                                    .collect(),
-                                snapped_fade,
-                                window,
-                                cx,
-                                |this, v, _, cx| {
-                                    let secs = f64::from(v) / 10.0;
+                    self.kv_row(
+                        self.text("淡入淡出", "Fade in/out"),
+                        self.dropdown(
+                            "trial-audio-fade",
+                            self.text("首尾淡入 / 淡出时长", "Fade in / out duration"),
+                            fade_choices.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                            fade_choices
+                                .iter()
+                                .position(|(v, _)| *v == snapped_fade)
+                                .unwrap_or(0),
+                            self.busy(),
+                            window,
+                            cx,
+                            move |this, idx, _, cx| {
+                                if let Some((v, _)) = fade_choices.get(idx) {
+                                    let secs = f64::from(*v) / 10.0;
                                     let cur = this.current_mut();
                                     cur.audio_fade_in = secs;
                                     cur.audio_fade_out = secs;
                                     cx.notify();
-                                },
-                            ),
+                                }
+                            },
                         ),
+                        cx,
+                    ),
                 );
             if audio_only {
                 let mut vol_tags = Vec::new();
@@ -2782,6 +2805,13 @@ impl TrialWorkspace {
                 .iter()
                 .min_by_key(|(v, _)| v.abs_diff(s.subtitle_font_size))
                 .map_or(0, |(v, _)| *v);
+            let sub_idx = subs.iter().position(|(v, _)| *v == active_sub).unwrap_or(0);
+            let sub_values: Vec<_> = subs.iter().map(|(v, _)| *v).collect();
+            let fs_idx = font_sizes
+                .iter()
+                .position(|(v, _)| *v == snapped_fs)
+                .unwrap_or(0);
+            let _ = subs_cols;
             sec = sec
                 .child(
                     self.param_card_resettable(
@@ -2796,27 +2826,27 @@ impl TrialWorkspace {
                         },
                         cx,
                     )
-                    .parameter_help(
+                    .child(self.kv_row_help(
+                        self.text("字幕处理", "Subtitles"),
                         self.text("内嵌字幕", "Embedded subtitles"),
                         parameter_help::SUBTITLES,
-                        cx,
-                    )
-                    .child(
-                        self.draggable_segments(
-                            ("trial-subtitles", subs_cols),
-                            subs.into_iter()
-                                .enumerate()
-                                .map(|(i, (v, l))| (v, ui_button::button(("sub", i)).label(l)))
-                                .collect(),
-                            active_sub,
+                        self.dropdown(
+                            "trial-subtitles",
+                            self.text("内嵌字幕", "Embedded subtitles"),
+                            subs.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                            sub_idx,
+                            self.busy(),
                             window,
                             cx,
-                            |this, v, _, cx| {
-                                this.current_mut().subtitles = v;
-                                cx.notify();
+                            move |this, idx, _, cx| {
+                                if let Some(v) = sub_values.get(idx) {
+                                    this.current_mut().subtitles = *v;
+                                    cx.notify();
+                                }
                             },
                         ),
-                    ),
+                        cx,
+                    )),
                 )
                 .child({
                     let mut burn_card = self
@@ -2887,35 +2917,25 @@ impl TrialWorkspace {
                     if let Some((progress, alpha, measure)) =
                         motion::collapse_progress("trial-sub-fs-collapse", has_ext_sub, window, cx)
                     {
-                        let sub_fs_block = div()
-                            .flex()
-                            .flex_col()
-                            .gap(Space::TIGHT)
-                            .child(
-                                div()
-                                    .caption()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(self.text("烧录字号 (px)", "Subtitle font size")),
-                            )
-                            .child(
-                                self.draggable_segments(
-                                    ("trial-sub-font-size", 5),
-                                    font_sizes
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (v, l))| {
-                                            (v, ui_button::button(("sub-fs", i)).label(l))
-                                        })
-                                        .collect(),
-                                    snapped_fs,
-                                    window,
-                                    cx,
-                                    |this, v, _, cx| {
-                                        this.current_mut().subtitle_font_size = v;
+                        let sub_fs_block = self.kv_row(
+                            self.text("烧录字号", "Font size"),
+                            self.dropdown(
+                                "trial-sub-font-size",
+                                self.text("烧录字号 (px)", "Subtitle font size"),
+                                font_sizes.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                fs_idx,
+                                self.busy(),
+                                window,
+                                cx,
+                                move |this, idx, _, cx| {
+                                    if let Some((v, _)) = font_sizes.get(idx) {
+                                        this.current_mut().subtitle_font_size = *v;
                                         cx.notify();
-                                    },
-                                ),
-                            );
+                                    }
+                                },
+                            ),
+                            cx,
+                        );
                         burn_card = burn_card.child(motion::wrap_collapse(
                             has_ext_sub,
                             progress,
@@ -2935,51 +2955,93 @@ impl TrialWorkspace {
         let p = &s.pdf;
         let mut sec = div().flex().flex_col().gap(Space::CARD).min_w_0();
 
-        // 1. Unified 3×3 PDF action selector (consistent single-select segmented grid)
+        // 1. Clean Key-Value dropdown for all 9 PDF actions (replaces the bulky 3x3 segment grid)
         let all_actions = [
-            (core::PdfAction::Compress, self.text("压缩瘦身", "Compress")),
-            (core::PdfAction::Merge, self.text("合并 PDF", "Merge")),
-            (core::PdfAction::Split, self.text("拆分提取", "Split")),
+            (
+                core::PdfAction::Compress,
+                self.text("压缩瘦身 · 减小文件体积", "Compress · Reduce file size"),
+                self.text("压缩瘦身", "Compress"),
+            ),
+            (
+                core::PdfAction::Merge,
+                self.text("合并 PDF · 多文件合成一份", "Merge PDF · Combine files"),
+                self.text("合并 PDF", "Merge PDF"),
+            ),
+            (
+                core::PdfAction::Split,
+                self.text("拆分提取 · 按页码范围导出", "Split · Extract page ranges"),
+                self.text("拆分提取", "Split & extract"),
+            ),
             (
                 core::PdfAction::ToImages,
+                self.text("PDF 转图 · 逐页渲染图片", "PDF to images · Render pages"),
                 self.text("PDF 转图", "To images"),
             ),
             (
                 core::PdfAction::FromImages,
-                self.text("图转 PDF", "Img → PDF"),
+                self.text("图转 PDF · 多图排版成册", "Images to PDF · Assemble pages"),
+                self.text("图转 PDF", "Images → PDF"),
             ),
             (
                 core::PdfAction::ExtractImages,
-                self.text("提取图片", "Extract img"),
+                self.text(
+                    "提取图片 · 导出内嵌原图",
+                    "Extract images · Export embedded",
+                ),
+                self.text("提取图片", "Extract images"),
             ),
-            (core::PdfAction::Rotate, self.text("旋转页面", "Rotate")),
+            (
+                core::PdfAction::Rotate,
+                self.text(
+                    "旋转页面 · 90° / 180° / 270°",
+                    "Rotate pages · 90° / 180° / 270°",
+                ),
+                self.text("旋转页面", "Rotate pages"),
+            ),
             (
                 core::PdfAction::DeletePages,
-                self.text("删除页面", "Delete"),
+                self.text("删除页面 · 移除指定页码", "Delete pages · Remove pages"),
+                self.text("删除页面", "Delete pages"),
             ),
             (
                 core::PdfAction::Watermark,
+                self.text(
+                    "水印页码 · 叠加文字与页码",
+                    "Watermark · Text & page numbers",
+                ),
                 self.text("水印页码", "Watermark"),
             ),
         ];
+        let act_idx = all_actions
+            .iter()
+            .position(|(a, _, _)| *a == p.action)
+            .unwrap_or(0);
 
         let mut action_card = self.param_card(self.text("PDF 处理方式", "PDF action"), cx);
         action_card = action_card.child(
-            self.draggable_segments(
-                ("pdf-action-grid", 3),
-                all_actions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (act, lbl))| (*act, ui_button::button(("pdf-act", i)).label(*lbl)))
-                    .collect(),
-                p.action,
-                window,
+            self.kv_row(
+                self.text("处理方式", "Action"),
+                self.dropdown_inner(
+                    "pdf-action-grid",
+                    self.text("PDF 处理方式", "PDF action"),
+                    all_actions
+                        .iter()
+                        .map(|(_, l, _)| (*l).to_owned())
+                        .collect(),
+                    Some(all_actions[act_idx].2.to_owned()),
+                    act_idx,
+                    self.busy(),
+                    window,
+                    cx,
+                    move |this, idx, window, cx| {
+                        if let Some((act, _, _)) = all_actions.get(idx) {
+                            this.current_mut().pdf.action = *act;
+                            this.load_editor(window, cx);
+                            cx.notify();
+                        }
+                    },
+                ),
                 cx,
-                |this, act, window, cx| {
-                    this.current_mut().pdf.action = act;
-                    this.load_editor(window, cx);
-                    cx.notify();
-                },
             ),
         );
         sec = sec.child(action_card);
@@ -3018,30 +3080,36 @@ impl TrialWorkspace {
                         self.text("强力压缩", "Strong"),
                     ),
                 ];
-                opts_card = opts_card.child(
-                    self.draggable_segments(
-                        ("pdf-comp-level", 3),
-                        levels
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (v, l))| (v, ui_button::button(("pdf-lvl", i)).label(l)))
-                            .collect(),
-                        p.compression,
+                let lvl_idx = levels
+                    .iter()
+                    .position(|(v, _)| *v == p.compression)
+                    .unwrap_or(1);
+                opts_card = opts_card.child(self.kv_row(
+                    self.text("压缩档位", "Level"),
+                    self.dropdown(
+                        "pdf-comp-level",
+                        self.text("压缩档位", "Compression level"),
+                        levels.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                        lvl_idx,
+                        self.busy(),
                         window,
                         cx,
-                        |this, lvl, window, cx| {
-                            let pdf = &mut this.current_mut().pdf;
-                            pdf.compression = lvl;
-                            pdf.jpeg_quality = match lvl {
-                                core::libff::PdfCompressionLevel::Lossless => 90,
-                                core::libff::PdfCompressionLevel::Balanced => 78,
-                                core::libff::PdfCompressionLevel::Strong => 58,
-                            };
-                            this.load_editor(window, cx);
-                            cx.notify();
+                        move |this, idx, window, cx| {
+                            if let Some((lvl, _)) = levels.get(idx) {
+                                let pdf = &mut this.current_mut().pdf;
+                                pdf.compression = *lvl;
+                                pdf.jpeg_quality = match lvl {
+                                    core::libff::PdfCompressionLevel::Lossless => 90,
+                                    core::libff::PdfCompressionLevel::Balanced => 78,
+                                    core::libff::PdfCompressionLevel::Strong => 58,
+                                };
+                                this.load_editor(window, cx);
+                                cx.notify();
+                            }
                         },
                     ),
-                );
+                    cx,
+                ));
                 let show_pdf_q = p.compression != core::libff::PdfCompressionLevel::Lossless;
                 if let Some((prog, alpha, measure)) =
                     motion::collapse_progress("pdf-compress-quality", show_pdf_q, window, cx)
@@ -3118,23 +3186,30 @@ impl TrialWorkspace {
                     (200, "200 DPI"),
                     (300, "300 DPI"),
                 ];
+                let ifmt_idx = fmts
+                    .iter()
+                    .position(|(v, _)| *v == p.image_format)
+                    .unwrap_or(0);
                 opts_card = opts_card
-                    .child(
-                        self.draggable_segments(
-                            ("pdf-img-fmt", 3),
-                            fmts.into_iter()
-                                .enumerate()
-                                .map(|(i, (v, l))| (v, ui_button::button(("pdf-ifmt", i)).label(l)))
-                                .collect(),
-                            p.image_format,
+                    .child(self.kv_row(
+                        self.text("图片格式", "Format"),
+                        self.dropdown(
+                            "pdf-img-fmt",
+                            self.text("导出图片格式", "Export image format"),
+                            fmts.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                            ifmt_idx,
+                            self.busy(),
                             window,
                             cx,
-                            |this, fmt, _, cx| {
-                                this.current_mut().pdf.image_format = fmt;
-                                cx.notify();
+                            move |this, idx, _, cx| {
+                                if let Some((fmt, _)) = fmts.get(idx) {
+                                    this.current_mut().pdf.image_format = *fmt;
+                                    cx.notify();
+                                }
                             },
                         ),
-                    )
+                        cx,
+                    ))
                     .child(self.quick_chips(
                         "pdf-dpi-chips",
                         dpi_presets,
@@ -3204,40 +3279,53 @@ impl TrialWorkspace {
                         self.text("横向", "Landscape"),
                     ),
                 ];
+                let sz_idx = sizes
+                    .iter()
+                    .position(|(v, _)| *v == p.page_size)
+                    .unwrap_or(0);
+                let ori_idx = oris
+                    .iter()
+                    .position(|(v, _)| *v == p.orientation)
+                    .unwrap_or(0);
                 opts_card = opts_card
-                    .child(
-                        self.draggable_segments(
-                            ("pdf-page-size", 3),
-                            sizes
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (v, l))| (v, ui_button::button(("pdf-psz", i)).label(l)))
-                                .collect(),
-                            p.page_size,
+                    .child(self.kv_row(
+                        self.text("纸张尺寸", "Page size"),
+                        self.dropdown(
+                            "pdf-page-size",
+                            self.text("纸张尺寸", "Page size"),
+                            sizes.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                            sz_idx,
+                            self.busy(),
                             window,
                             cx,
-                            |this, sz, _, cx| {
-                                this.current_mut().pdf.page_size = sz;
-                                cx.notify();
+                            move |this, idx, _, cx| {
+                                if let Some((sz, _)) = sizes.get(idx) {
+                                    this.current_mut().pdf.page_size = *sz;
+                                    cx.notify();
+                                }
                             },
                         ),
-                    )
-                    .child(
-                        self.draggable_segments(
-                            ("pdf-ori", 3),
-                            oris.into_iter()
-                                .enumerate()
-                                .map(|(i, (v, l))| (v, ui_button::button(("pdf-ori", i)).label(l)))
-                                .collect(),
-                            p.orientation,
+                        cx,
+                    ))
+                    .child(self.kv_row(
+                        self.text("页面方向", "Orientation"),
+                        self.dropdown(
+                            "pdf-ori",
+                            self.text("页面方向", "Orientation"),
+                            oris.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                            ori_idx,
+                            self.busy(),
                             window,
                             cx,
-                            |this, ori, _, cx| {
-                                this.current_mut().pdf.orientation = ori;
-                                cx.notify();
+                            move |this, idx, _, cx| {
+                                if let Some((ori, _)) = oris.get(idx) {
+                                    this.current_mut().pdf.orientation = *ori;
+                                    cx.notify();
+                                }
                             },
                         ),
-                    )
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -3268,24 +3356,30 @@ impl TrialWorkspace {
                     (core::libff::PdfRotation::Deg270, "270° CCW"),
                 ];
                 let choices = if self.english { rots_en } else { rots };
+                let rot_idx = choices
+                    .iter()
+                    .position(|(v, _)| *v == p.rotation)
+                    .unwrap_or(0);
                 opts_card = opts_card
-                    .child(
-                        self.draggable_segments(
-                            ("pdf-rot", 3),
-                            choices
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (v, l))| (v, ui_button::button(("pdf-r", i)).label(l)))
-                                .collect(),
-                            p.rotation,
+                    .child(self.kv_row(
+                        self.text("旋转方向", "Rotation"),
+                        self.dropdown(
+                            "pdf-rot",
+                            self.text("旋转方向", "Page rotation"),
+                            choices.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                            rot_idx,
+                            self.busy(),
                             window,
                             cx,
-                            |this, r, _, cx| {
-                                this.current_mut().pdf.rotation = r;
-                                cx.notify();
+                            move |this, idx, _, cx| {
+                                if let Some((r, _)) = choices.get(idx) {
+                                    this.current_mut().pdf.rotation = *r;
+                                    cx.notify();
+                                }
                             },
                         ),
-                    )
+                        cx,
+                    ))
                     .child(self.compact_field(
                         PDF_PAGES,
                         self.text(
@@ -3313,22 +3407,29 @@ impl TrialWorkspace {
                     (core::libff::PdfImageFormat::Jpeg, "JPG"),
                     (core::libff::PdfImageFormat::Webp, "WEBP"),
                 ];
-                opts_card = opts_card.child(
-                    self.draggable_segments(
-                        ("pdf-ext-fmt", 3),
-                        fmts.into_iter()
-                            .enumerate()
-                            .map(|(i, (v, l))| (v, ui_button::button(("pdf-efmt", i)).label(l)))
-                            .collect(),
-                        p.image_format,
+                let efmt_idx = fmts
+                    .iter()
+                    .position(|(v, _)| *v == p.image_format)
+                    .unwrap_or(0);
+                opts_card = opts_card.child(self.kv_row(
+                    self.text("导出格式", "Format"),
+                    self.dropdown(
+                        "pdf-ext-fmt",
+                        self.text("导出图片格式", "Export image format"),
+                        fmts.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                        efmt_idx,
+                        self.busy(),
                         window,
                         cx,
-                        |this, fmt, _, cx| {
-                            this.current_mut().pdf.image_format = fmt;
-                            cx.notify();
+                        move |this, idx, _, cx| {
+                            if let Some((fmt, _)) = fmts.get(idx) {
+                                this.current_mut().pdf.image_format = *fmt;
+                                cx.notify();
+                            }
                         },
                     ),
-                );
+                    cx,
+                ));
                 let show_pdf_q = p.image_format != core::libff::PdfImageFormat::Png;
                 if let Some((prog, alpha, measure)) =
                     motion::collapse_progress("pdf-extimg-quality", show_pdf_q, window, cx)
@@ -3489,7 +3590,11 @@ impl TrialWorkspace {
         (slide_y, opacity)
     }
 
-    fn parameter_content_column(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn parameter_inspector_header(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let s = self.current().clone();
         let show_media_tabs =
             self.mode == Mode::Media && !s.format.audio_only() && s.format != Format::Gif;
@@ -3508,13 +3613,12 @@ impl TrialWorkspace {
         } else {
             cx.theme().primary
         };
-        let header = div()
+        div()
             .flex()
             .flex_col()
             .items_start()
             .flex_none()
             .gap(Space::CONTROL)
-            .pb(Space::CONTROL)
             .w_full()
             .id("trial-parameters-header")
             .role(Role::Group)
@@ -3604,63 +3708,45 @@ impl TrialWorkspace {
                     ),
             )
             .when(show_media_tabs, |el| {
-                let tabs = [
+                let items = vec![
                     (
                         ParamTab::General,
+                        "ptab-general",
                         self.text("常用", "Main"),
                         tab_has_mods(ParamTab::General),
+                        None,
                     ),
                     (
                         ParamTab::Picture,
+                        "ptab-picture",
                         self.text("画面", "Pic"),
                         tab_has_mods(ParamTab::Picture),
+                        None,
                     ),
                     (
                         ParamTab::Filters,
+                        "ptab-filters",
                         self.text("滤镜", "Flt"),
                         tab_has_mods(ParamTab::Filters),
+                        None,
                     ),
                     (
                         ParamTab::Video,
+                        "ptab-video",
                         self.text("编码", "Vid"),
                         tab_has_mods(ParamTab::Video),
+                        None,
                     ),
                     (
                         ParamTab::Audio,
+                        "ptab-audio",
                         self.text("音字", "Aud"),
                         tab_has_mods(ParamTab::Audio),
+                        None,
                     ),
                 ];
-                let items = tabs
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (tab, label, modified))| {
-                        let _ = tab == active_tab;
-                        let btn = ui_button::button(("ptab", i)).child(
-                            div()
-                                .relative()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(label)
-                                .when(modified, |cell| {
-                                    cell.child(
-                                        div()
-                                            .absolute()
-                                            .bottom(px(2.))
-                                            .w(px(12.))
-                                            .h(px(2.))
-                                            .rounded_full()
-                                            .bg(primary_fg.opacity(0.90)),
-                                    )
-                                }),
-                        );
-                        (tab, btn)
-                    })
-                    .collect();
-                el.child(self.draggable_segments(
-                    ("trial-param-tabs", 5),
+                el.child(self.underline_tabs(
+                    "trial-param-tabs",
                     items,
                     active_tab,
                     window,
@@ -3670,7 +3756,19 @@ impl TrialWorkspace {
                         cx.notify();
                     },
                 ))
-            });
+            })
+    }
+
+    fn parameter_inspector_body(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let s = self.current().clone();
+        let show_media_tabs =
+            self.mode == Mode::Media && !s.format.audio_only() && s.format != Format::Gif;
+        let active_tab = if show_media_tabs {
+            self.param_tab
+        } else {
+            ParamTab::General
+        };
+        let mods = self.modified_params(&s);
 
         let tab_index = match active_tab {
             ParamTab::General => 0usize,
@@ -3735,135 +3833,35 @@ impl TrialWorkspace {
                 panel = panel.child(self.pdf_section(&s, window, cx));
             } else {
                 let mut format_card = self.param_card(self.text("输出格式", "Output format"), cx);
+                let fmt_help = parameter_help::format_help(s.format);
                 match self.mode {
                     Mode::Pdf => {}
                     Mode::Image => {
-                        let all_images = [
-                            (Format::Jpeg, "JPG"),
-                            (Format::Png, "PNG"),
-                            (Format::Webp, "WEBP"),
-                            (Format::Avif, "AVIF"),
-                            (Format::Ico, "ICO"),
-                            (Format::Icns, "ICNS"),
-                            (Format::Bmp, "BMP"),
-                            (Format::Tiff, "TIFF"),
-                            (Format::Tga, "TGA"),
-                            (Format::Qoi, "QOI"),
-                            (Format::Dds, "DDS"),
-                            (Format::Ktx2, "KTX2"),
-                        ]
-                        .into_iter()
-                        .map(|(format, label)| {
-                            (
-                                format,
-                                ui_button::button(format.extension())
-                                    .label(label)
-                                    .parameter_help(
-                                        format.extension(),
-                                        parameter_help::format_help(format),
-                                        cx,
-                                    ),
-                            )
-                        })
-                        .collect();
-                        format_card = format_card.child(self.draggable_segments(
-                            ("image-formats-grid", 4),
-                            all_images,
-                            s.format,
-                            window,
+                        format_card = format_card.child(self.kv_row_help(
+                            self.text("目标格式", "Format"),
+                            s.format.extension(),
+                            fmt_help,
+                            self.image_format_control(window, cx),
                             cx,
-                            Self::change_format,
                         ));
                     }
                     Mode::Audio => {
-                        let primary_audio = [Format::M4a, Format::Mp3, Format::Wav, Format::Flac]
-                            .into_iter()
-                            .map(|format| {
-                                (
-                                    format,
-                                    ui_button::button(format.extension())
-                                        .label(format.extension().to_uppercase())
-                                        .parameter_help(
-                                            format.extension(),
-                                            parameter_help::format_help(format),
-                                            cx,
-                                        ),
-                                )
-                            })
-                            .collect();
-                        format_card = format_card
-                            .child(self.draggable_segments(
-                                ("audio-formats", 4),
-                                primary_audio,
-                                s.format,
-                                window,
-                                cx,
-                                Self::change_format,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(Space::CONTROL)
-                                    .child(
-                                        div()
-                                            .caption()
-                                            .flex_none()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(self.text("其他格式", "Other")),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(self.extra_audio_format_control(window, cx)),
-                                    ),
-                            );
+                        format_card = format_card.child(self.kv_row_help(
+                            self.text("目标格式", "Format"),
+                            s.format.extension(),
+                            fmt_help,
+                            self.audio_format_control(window, cx),
+                            cx,
+                        ));
                     }
                     Mode::Media => {
-                        let primary = [Format::Mp4, Format::Mkv, Format::Webm, Format::Mov]
-                            .into_iter()
-                            .map(|format| {
-                                (
-                                    format,
-                                    ui_button::button(format.extension())
-                                        .label(format.extension().to_uppercase())
-                                        .parameter_help(
-                                            format.extension(),
-                                            parameter_help::format_help(format),
-                                            cx,
-                                        ),
-                                )
-                            })
-                            .collect();
-                        format_card = format_card
-                            .child(self.draggable_segments(
-                                ("video-formats", 4),
-                                primary,
-                                s.format,
-                                window,
-                                cx,
-                                Self::change_format,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(Space::CONTROL)
-                                    .child(
-                                        div()
-                                            .caption()
-                                            .flex_none()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(self.text("动图/音频", "Other")),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(self.extra_format_control(window, cx)),
-                                    ),
-                            );
+                        format_card = format_card.child(self.kv_row_help(
+                            self.text("目标格式", "Format"),
+                            s.format.extension(),
+                            fmt_help,
+                            self.media_format_control(window, cx),
+                            cx,
+                        ));
                     }
                 }
                 panel = panel.child(format_card);
@@ -3915,36 +3913,28 @@ impl TrialWorkspace {
                         size_presets.iter().map(|(_, _, l)| l.clone()).collect();
                     icon_card = icon_card
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(Space::TIGHT)
-                                .child(
-                                    div()
-                                        .caption()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(self.text("内含分辨率档位", "Included icon sizes")),
-                                )
-                                .child(
-                                    self.draggable_segments(
-                                        ("trial-icon-sizes", 3),
-                                        size_presets
-                                            .iter()
-                                            .map(|(i, label, _)| {
-                                                (*i, ui_button::button(("icsz", *i)).label(*label))
-                                            })
-                                            .collect(),
-                                        active_size_idx,
-                                        window,
-                                        cx,
-                                        move |this, idx, _, cx| {
-                                            if let Some(list) = size_choices.get(idx) {
-                                                this.current_mut().icon.sizes = list.clone();
-                                                cx.notify();
-                                            }
-                                        },
-                                    ),
+                            self.kv_row(
+                                self.text("尺寸档位", "Icon sizes"),
+                                self.dropdown(
+                                    "trial-icon-sizes",
+                                    self.text("内含分辨率档位", "Included icon sizes"),
+                                    size_presets
+                                        .iter()
+                                        .map(|(_, label, _)| (*label).to_owned())
+                                        .collect(),
+                                    active_size_idx,
+                                    self.busy(),
+                                    window,
+                                    cx,
+                                    move |this, idx, _, cx| {
+                                        if let Some(list) = size_choices.get(idx) {
+                                            this.current_mut().icon.sizes = list.clone();
+                                            cx.notify();
+                                        }
+                                    },
                                 ),
+                                cx,
+                            ),
                         )
                         .child(
                             div()
@@ -3998,76 +3988,64 @@ impl TrialWorkspace {
                             s.icon.corner_radius_percent, s.icon.padding_percent
                         )
                     };
+                    let icon_radii = [
+                        (0u8, self.text("直角 (0%)", "Square (0%)")),
+                        (12, "12%"),
+                        (22, self.text("苹果超椭圆 (22%)", "macOS (22%)")),
+                        (50, self.text("圆形 (50%)", "Circle (50%)")),
+                    ];
+                    let icon_pads = [(0u8, "0%"), (6, "6%"), (12, "12%"), (20, "20%")];
                     let icon_style_body = div()
                         .flex()
                         .flex_col()
                         .gap(Space::CONTROL)
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(Space::TIGHT)
-                                .child(
-                                    div()
-                                        .caption()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(self.text("圆角 / 苹果风超椭圆", "Corner radius")),
-                                )
-                                .child(
-                                    self.draggable_segments(
-                                        ("trial-icon-radius", 4),
-                                        [
-                                            (0u8, self.text("直角", "0%")),
-                                            (12, "12%"),
-                                            (22, self.text("苹果 22%", "macOS 22%")),
-                                            (50, self.text("圆形", "Circle")),
-                                        ]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (r, l))| {
-                                            (r, ui_button::button(("icrad", i)).label(l))
-                                        })
-                                        .collect(),
-                                        s.icon.corner_radius_percent,
-                                        window,
-                                        cx,
-                                        |this, r, _, cx| {
-                                            this.current_mut().icon.corner_radius_percent = r;
+                            self.kv_row(
+                                self.text("圆角样式", "Radius"),
+                                self.dropdown(
+                                    "trial-icon-radius",
+                                    self.text("圆角 / 苹果风超椭圆", "Corner radius"),
+                                    icon_radii.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                    icon_radii
+                                        .iter()
+                                        .position(|(r, _)| *r == s.icon.corner_radius_percent)
+                                        .unwrap_or(0),
+                                    self.busy(),
+                                    window,
+                                    cx,
+                                    move |this, idx, _, cx| {
+                                        if let Some((r, _)) = icon_radii.get(idx) {
+                                            this.current_mut().icon.corner_radius_percent = *r;
                                             cx.notify();
-                                        },
-                                    ),
+                                        }
+                                    },
                                 ),
+                                cx,
+                            ),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(Space::TIGHT)
-                                .child(
-                                    div()
-                                        .caption()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(self.text("内边距留白", "Inner padding")),
-                                )
-                                .child(
-                                    self.draggable_segments(
-                                        ("trial-icon-padding", 4),
-                                        [(0u8, "0%"), (6, "6%"), (12, "12%"), (20, "20%")]
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, (p, l))| {
-                                                (p, ui_button::button(("icpad", i)).label(l))
-                                            })
-                                            .collect(),
-                                        s.icon.padding_percent,
-                                        window,
-                                        cx,
-                                        |this, p, _, cx| {
-                                            this.current_mut().icon.padding_percent = p;
+                            self.kv_row(
+                                self.text("内边距留白", "Padding"),
+                                self.dropdown(
+                                    "trial-icon-padding",
+                                    self.text("内边距留白", "Inner padding"),
+                                    icon_pads.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                    icon_pads
+                                        .iter()
+                                        .position(|(p, _)| *p == s.icon.padding_percent)
+                                        .unwrap_or(0),
+                                    self.busy(),
+                                    window,
+                                    cx,
+                                    move |this, idx, _, cx| {
+                                        if let Some((p, _)) = icon_pads.get(idx) {
+                                            this.current_mut().icon.padding_percent = *p;
                                             cx.notify();
-                                        },
-                                    ),
+                                        }
+                                    },
                                 ),
+                                cx,
+                            ),
                         );
                     panel = panel.child(icon_card).child(self.collapsible_param_card(
                         "sec-icon-style",
@@ -4115,30 +4093,42 @@ impl TrialWorkspace {
                             Goal::AudioBitrate => 0,
                         };
                         let goals = [
-                            self.text("质量", "Quality"),
-                            self.text("码率", "Bitrate"),
-                            self.text("体积", "Size"),
-                            self.text("占比", "Ratio"),
+                            (
+                                self.text("按画质 (CRF) · 推荐", "Quality (CRF) · Recommended"),
+                                self.text("按画质 (CRF)", "Quality (CRF)"),
+                            ),
+                            (
+                                self.text(
+                                    "按码率 (kb/s) · 恒定带宽",
+                                    "Bitrate (kb/s) · Fixed rate",
+                                ),
+                                self.text("按码率 (kb/s)", "Bitrate (kb/s)"),
+                            ),
+                            (
+                                self.text("目标体积 (MiB) · 精准控大小", "Target size (MiB)"),
+                                self.text("目标体积 (MiB)", "Target size"),
+                            ),
+                            (
+                                self.text("源文件占比 (%) · 按比例压缩", "Source ratio (%)"),
+                                self.text("源文件占比 (%)", "Source ratio"),
+                            ),
                         ];
-                        let items = goals
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, label)| {
-                                (
-                                    index,
-                                    ui_button::button(("goal", index))
-                                        .label(label)
-                                        .parameter_help(label, parameter_help::GOALS[index], cx),
-                                )
-                            })
-                            .collect();
-                        quality_card = quality_card.child(self.draggable_segments(
-                            ("trial-goal-segments", 4),
-                            items,
-                            selected_goal,
-                            window,
+                        quality_card = quality_card.child(self.kv_row_help(
+                            self.text("压缩模式", "Rate control"),
+                            self.text("质量与体积模式", "Quality & size mode"),
+                            parameter_help::GOALS[selected_goal],
+                            self.dropdown_inner(
+                                "trial-goal-select",
+                                self.text("压缩模式", "Rate control mode"),
+                                goals.iter().map(|(l, _)| (*l).to_owned()).collect(),
+                                Some(goals[selected_goal].1.to_owned()),
+                                selected_goal,
+                                self.busy(),
+                                window,
+                                cx,
+                                Self::change_goal,
+                            ),
                             cx,
-                            Self::change_goal,
                         ));
                     }
                     if s.format == Format::Png {
@@ -4255,40 +4245,32 @@ impl TrialWorkspace {
                                 "#F4F5F7" => "#F4F5F7",
                                 _ => "",
                             };
-                            quality_card = quality_card.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(Space::TIGHT)
-                                    .child(
-                                        div()
-                                            .caption()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(self.text(
-                                                "透明图转不透明时的背景填充",
-                                                "Alpha background fill",
-                                            )),
-                                    )
-                                    .child(
-                                        self.draggable_segments(
-                                            ("trial-img-bg", 3),
-                                            bg_choices
-                                                .into_iter()
-                                                .enumerate()
-                                                .map(|(i, (hex, l))| {
-                                                    (hex, ui_button::button(("imgbg", i)).label(l))
-                                                })
-                                                .collect(),
-                                            cur_bg,
-                                            window,
-                                            cx,
-                                            |this, hex, _, cx| {
-                                                this.current_mut().image_bg_color = hex.to_owned();
-                                                cx.notify();
-                                            },
-                                        ),
+                            let bg_idx = bg_choices
+                                .iter()
+                                .position(|(hex, _)| *hex == cur_bg)
+                                .unwrap_or(0);
+                            quality_card = quality_card.child(self.kv_row(
+                                self.text("透明底色", "Alpha fill"),
+                                self.dropdown(
+                                    "trial-img-bg",
+                                    self.text(
+                                        "透明图转不透明时的背景填充",
+                                        "Alpha background fill",
                                     ),
-                            );
+                                    bg_choices.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                    bg_idx,
+                                    self.busy(),
+                                    window,
+                                    cx,
+                                    move |this, idx, _, cx| {
+                                        if let Some((hex, _)) = bg_choices.get(idx) {
+                                            this.current_mut().image_bg_color = (*hex).to_owned();
+                                            cx.notify();
+                                        }
+                                    },
+                                ),
+                                cx,
+                            ));
                         }
                         if matches!(s.format, Format::Jpeg | Format::Png | Format::Webp) {
                             quality_card = quality_card.child(self.compact_field(
@@ -4398,46 +4380,40 @@ impl TrialWorkspace {
                     } else {
                         self.text("原图色彩", "Original").into()
                     };
+                    let img_sharpen = [
+                        (core::Sharpen::Off, self.text("关闭", "Off")),
+                        (core::Sharpen::Light, self.text("轻度锐化", "Light")),
+                        (core::Sharpen::Medium, self.text("中度锐化", "Medium")),
+                        (core::Sharpen::Strong, self.text("强力锐化", "Strong")),
+                    ];
                     let img_flt_body = div()
                         .flex()
                         .flex_col()
                         .gap(Space::CONTROL)
                         .min_w_0()
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(Space::TIGHT)
-                                .child(
-                                    div()
-                                        .caption()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(self.text("锐化增强", "Sharpen")),
-                                )
-                                .child(
-                                    self.draggable_segments(
-                                        ("trial-img-sharpen", 4),
-                                        [
-                                            (core::Sharpen::Off, self.text("关闭", "Off")),
-                                            (core::Sharpen::Light, self.text("轻", "Light")),
-                                            (core::Sharpen::Medium, self.text("中", "Med")),
-                                            (core::Sharpen::Strong, self.text("强", "Strong")),
-                                        ]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (v, l))| {
-                                            (v, ui_button::button(("isharp", i)).label(l))
-                                        })
-                                        .collect(),
-                                        s.sharpen,
-                                        window,
-                                        cx,
-                                        |this, v, _, cx| {
-                                            this.current_mut().sharpen = v;
+                            self.kv_row(
+                                self.text("锐化增强", "Sharpen"),
+                                self.dropdown(
+                                    "trial-img-sharpen",
+                                    self.text("锐化增强", "Sharpen"),
+                                    img_sharpen.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                    img_sharpen
+                                        .iter()
+                                        .position(|(v, _)| *v == s.sharpen)
+                                        .unwrap_or(0),
+                                    self.busy(),
+                                    window,
+                                    cx,
+                                    move |this, idx, _, cx| {
+                                        if let Some((v, _)) = img_sharpen.get(idx) {
+                                            this.current_mut().sharpen = *v;
                                             cx.notify();
-                                        },
-                                    ),
+                                        }
+                                    },
                                 ),
+                                cx,
+                            ),
                         )
                         .child(checkbox(
                             "trial-img-grayscale",
@@ -4543,38 +4519,31 @@ impl TrialWorkspace {
                         .gap(Space::CONTROL)
                         .min_w_0()
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(Space::TIGHT)
-                                .child(
-                                    div()
-                                        .caption()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(self.text(
-                                            "2 的幂次 (POT) 纹理对齐",
-                                            "Power-of-two (POT) align",
-                                        )),
-                                )
-                                .child(
-                                    self.draggable_segments(
-                                        ("trial-tex-pot", 4),
-                                        pot_choices
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, (m, l))| {
-                                                (m, ui_button::button(("tex-pot", i)).label(l))
-                                            })
-                                            .collect(),
-                                        tex.pot_align,
-                                        window,
-                                        cx,
-                                        |this, m, _, cx| {
-                                            this.current_mut().texture.pot_align = m;
-                                            cx.notify();
-                                        },
+                            self.kv_row(
+                                self.text("POT 对齐", "POT align"),
+                                self.dropdown(
+                                    "trial-tex-pot",
+                                    self.text(
+                                        "2 的幂次 (POT) 纹理对齐",
+                                        "Power-of-two (POT) align",
                                     ),
+                                    pot_choices.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                    pot_choices
+                                        .iter()
+                                        .position(|(m, _)| *m == tex.pot_align)
+                                        .unwrap_or(0),
+                                    self.busy(),
+                                    window,
+                                    cx,
+                                    move |this, idx, _, cx| {
+                                        if let Some((m, _)) = pot_choices.get(idx) {
+                                            this.current_mut().texture.pot_align = *m;
+                                            cx.notify();
+                                        }
+                                    },
                                 ),
+                                cx,
+                            ),
                         )
                         .child(
                             div()
@@ -4635,82 +4604,69 @@ impl TrialWorkspace {
                                 ),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(Space::TIGHT)
-                                .child(
-                                    div()
-                                        .caption()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(
-                                            self.text(
-                                                "防黑边 Alpha 边缘扩色",
-                                                "Alpha edge dilation",
-                                            ),
-                                        ),
-                                )
-                                .child(
-                                    self.draggable_segments(
-                                        ("trial-tex-dilate", 4),
-                                        dilate_choices
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, (px_v, l))| {
-                                                (px_v, ui_button::button(("tex-dil", i)).label(l))
-                                            })
-                                            .collect(),
-                                        snapped_dilate,
-                                        window,
-                                        cx,
-                                        |this, px_v, _, cx| {
-                                            this.current_mut().texture.alpha_dilation_px = px_v;
+                            self.kv_row(
+                                self.text("Alpha 扩色", "Edge dilate"),
+                                self.dropdown(
+                                    "trial-tex-dilate",
+                                    self.text("防黑边 Alpha 边缘扩色", "Alpha edge dilation"),
+                                    dilate_choices
+                                        .iter()
+                                        .map(|(_, l)| (*l).to_owned())
+                                        .collect(),
+                                    dilate_choices
+                                        .iter()
+                                        .position(|(v, _)| *v == snapped_dilate)
+                                        .unwrap_or(0),
+                                    self.busy(),
+                                    window,
+                                    cx,
+                                    move |this, idx, _, cx| {
+                                        if let Some((px_v, _)) = dilate_choices.get(idx) {
+                                            this.current_mut().texture.alpha_dilation_px = *px_v;
                                             cx.notify();
-                                        },
-                                    ),
+                                        }
+                                    },
                                 ),
+                                cx,
+                            ),
                         )
                         .when(is_gpu_fmt, |col| {
                             let comp_choices = [
-                                (core::libff::GpuTextureCompression::Bc1, "BC1"),
-                                (core::libff::GpuTextureCompression::Bc3, "BC3/DXT5"),
-                                (core::libff::GpuTextureCompression::Bc4, "BC4"),
-                                (core::libff::GpuTextureCompression::Bc5, "BC5"),
-                                (core::libff::GpuTextureCompression::Rgba8, "RGBA8"),
+                                (core::libff::GpuTextureCompression::Bc1, "BC1 (RGB)"),
+                                (core::libff::GpuTextureCompression::Bc3, "BC3 / DXT5 (RGBA)"),
+                                (core::libff::GpuTextureCompression::Bc4, "BC4 (Single)"),
+                                (core::libff::GpuTextureCompression::Bc5, "BC5 (Normal)"),
+                                (
+                                    core::libff::GpuTextureCompression::Rgba8,
+                                    "RGBA8 (Uncompressed)",
+                                ),
                             ];
                             col.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(Space::TIGHT)
-                                    .child(
-                                        div()
-                                            .caption()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(self.text(
-                                                "GPU 块压缩格式 (DDS / KTX2)",
-                                                "GPU block compression",
-                                            )),
-                                    )
-                                    .child(
-                                        self.draggable_segments(
-                                            ("trial-gpu-comp", 3),
-                                            comp_choices
-                                                .into_iter()
-                                                .enumerate()
-                                                .map(|(i, (c, l))| {
-                                                    (c, ui_button::button(("gpu-c", i)).label(l))
-                                                })
-                                                .collect(),
-                                            s.gpu_texture.compression,
-                                            window,
-                                            cx,
-                                            |this, c, _, cx| {
-                                                this.current_mut().gpu_texture.compression = c;
-                                                cx.notify();
-                                            },
+                                self.kv_row(
+                                    self.text("GPU 压缩", "Block format"),
+                                    self.dropdown(
+                                        "trial-gpu-comp",
+                                        self.text(
+                                            "GPU 块压缩格式 (DDS / KTX2)",
+                                            "GPU block compression",
                                         ),
+                                        comp_choices.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                        comp_choices
+                                            .iter()
+                                            .position(|(c, _)| *c == s.gpu_texture.compression)
+                                            .unwrap_or(1),
+                                        self.busy(),
+                                        window,
+                                        cx,
+                                        move |this, idx, _, cx| {
+                                            if let Some((c, _)) = comp_choices.get(idx) {
+                                                this.current_mut().gpu_texture.compression = *c;
+                                                cx.notify();
+                                            }
+                                        },
                                     ),
+                                    cx,
+                                ),
                             )
                             .child(
                                 ui_button::compact_switch(
@@ -4769,22 +4725,27 @@ impl TrialWorkspace {
                                 cx,
                             )
                             .child(
-                                self.draggable_segments(
-                                    ("trial-gif-palette", 3),
-                                    gif_modes
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (v, l))| {
-                                            (v, ui_button::button(("gif-pal", i)).label(l))
-                                        })
-                                        .collect(),
-                                    s.gif_palette,
-                                    window,
+                                self.kv_row(
+                                    self.text("色板策略", "Palette"),
+                                    self.dropdown(
+                                        "trial-gif-palette",
+                                        self.text("GIF 调色板优化", "GIF palette engine"),
+                                        gif_modes.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                        gif_modes
+                                            .iter()
+                                            .position(|(v, _)| *v == s.gif_palette)
+                                            .unwrap_or(0),
+                                        self.busy(),
+                                        window,
+                                        cx,
+                                        move |this, idx, _, cx| {
+                                            if let Some((v, _)) = gif_modes.get(idx) {
+                                                this.current_mut().gif_palette = *v;
+                                                cx.notify();
+                                            }
+                                        },
+                                    ),
                                     cx,
-                                    |this, v, _, cx| {
-                                        this.current_mut().gif_palette = v;
-                                        cx.notify();
-                                    },
                                 ),
                             ),
                         )
@@ -4798,93 +4759,115 @@ impl TrialWorkspace {
                     let mut enc_body = div().flex().flex_col().gap(Space::CONTROL).min_w_0();
                     if s.format != Format::Webm && !s.stream_copy {
                         use ffcraft_core::VideoCodec::*;
-                        let codecs = [(H264, "H.264"), (H265, "H.265"), (Vp9, "VP9"), (Av1, "AV1")];
-                        let items = codecs
-                            .into_iter()
-                            .map(|(codec, label)| {
-                                (
-                                    codec,
-                                    ui_button::button(label).label(label).parameter_help(
-                                        label,
-                                        parameter_help::codec_help(codec),
-                                        cx,
-                                    ),
-                                )
-                            })
-                            .collect();
-                        let hw_choices = [
-                            (core::HardwareAccel::Software, self.text("CPU", "CPU")),
-                            (core::HardwareAccel::Auto, self.text("自动 GPU", "Auto GPU")),
-                            (core::HardwareAccel::Nvenc, "NVENC"),
-                            (core::HardwareAccel::Amf, "AMF"),
+                        let codecs = [
+                            (
+                                H264,
+                                self.text("H.264 (AVC) · 通用高兼容", "H.264 (AVC) · Universal"),
+                                "H.264 (AVC)",
+                            ),
+                            (
+                                H265,
+                                self.text("H.265 (HEVC) · 高压缩率", "H.265 (HEVC) · Compact"),
+                                "H.265 (HEVC)",
+                            ),
+                            (
+                                Vp9,
+                                self.text("VP9 · 网页与开源格式", "VP9 · Web & open"),
+                                "VP9",
+                            ),
+                            (
+                                Av1,
+                                self.text("AV1 · 次世代极致压缩", "AV1 · Next-gen"),
+                                "AV1",
+                            ),
                         ];
-                        let hw_items = hw_choices
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (hw, label))| {
-                                (
-                                    hw,
-                                    ui_button::button(("hw", i)).label(label).parameter_help(
-                                        label,
-                                        parameter_help::HW_ACCEL,
-                                        cx,
-                                    ),
-                                )
-                            })
-                            .collect();
+                        let codec_idx = codecs
+                            .iter()
+                            .position(|(c, _, _)| *c == s.codec)
+                            .unwrap_or(0);
+                        let hw_choices = [
+                            (
+                                core::HardwareAccel::Software,
+                                self.text("CPU 软件编码 · 画质最佳", "CPU software · Best quality"),
+                                self.text("CPU 软件", "CPU"),
+                            ),
+                            (
+                                core::HardwareAccel::Auto,
+                                self.text("自动 GPU 硬件加速", "Auto GPU hardware accel"),
+                                self.text("自动 GPU", "Auto GPU"),
+                            ),
+                            (
+                                core::HardwareAccel::Nvenc,
+                                self.text("NVIDIA NVENC 硬件编码", "NVIDIA NVENC"),
+                                "NVENC",
+                            ),
+                            (
+                                core::HardwareAccel::Amf,
+                                self.text("AMD AMF 硬件编码", "AMD AMF"),
+                                "AMF",
+                            ),
+                        ];
+                        let cur_hw = match s.hw_accel {
+                            core::HardwareAccel::MediaFoundation
+                            | core::HardwareAccel::VideoToolbox => core::HardwareAccel::Auto,
+                            other => other,
+                        };
+                        let hw_idx = hw_choices
+                            .iter()
+                            .position(|(hw, _, _)| *hw == cur_hw)
+                            .unwrap_or(0);
                         enc_body = enc_body
-                            .child(self.draggable_segments(
-                                ("trial-software-codec", codecs.len()),
-                                items,
-                                s.codec,
-                                window,
-                                cx,
-                                |this, codec, _, cx| {
-                                    let settings = this.current_mut();
-                                    settings.codec = codec;
-                                    settings.two_pass &= settings.supports_two_pass();
-                                    cx.notify();
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(Space::TIGHT)
-                                    .child(
-                                        div()
-                                            .caption()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .parameter_help(
-                                                self.text("编码加速", "Acceleration"),
-                                                parameter_help::HW_ACCEL,
-                                                cx,
-                                            )
-                                            .child(self.text("硬件加速", "Hardware accel")),
-                                    )
-                                    .child(self.draggable_segments(
-                                        ("trial-hw-accel", 4),
-                                        hw_items,
-                                        match s.hw_accel {
-                                            core::HardwareAccel::MediaFoundation
-                                            | core::HardwareAccel::VideoToolbox => {
-                                                core::HardwareAccel::Auto
-                                            }
-                                            other => other,
-                                        },
-                                        window,
-                                        cx,
-                                        |this, hw, _, cx| {
+                            .child(self.kv_row_help(
+                                self.text("视频编码", "Video codec"),
+                                codecs[codec_idx].2,
+                                parameter_help::codec_help(s.codec),
+                                self.dropdown_inner(
+                                    "trial-software-codec",
+                                    self.text("视频编码器", "Video codec"),
+                                    codecs.iter().map(|(_, l, _)| (*l).to_owned()).collect(),
+                                    Some(codecs[codec_idx].2.to_owned()),
+                                    codec_idx,
+                                    self.busy(),
+                                    window,
+                                    cx,
+                                    move |this, idx, _, cx| {
+                                        if let Some((codec, _, _)) = codecs.get(idx) {
                                             let settings = this.current_mut();
-                                            settings.hw_accel = hw;
-                                            if hw != core::HardwareAccel::Software {
+                                            settings.codec = *codec;
+                                            settings.two_pass &= settings.supports_two_pass();
+                                            cx.notify();
+                                        }
+                                    },
+                                ),
+                                cx,
+                            ))
+                            .child(self.kv_row_help(
+                                self.text("硬件加速", "Acceleration"),
+                                self.text("编码加速", "Acceleration"),
+                                parameter_help::HW_ACCEL,
+                                self.dropdown_inner(
+                                    "trial-hw-accel",
+                                    self.text("硬件加速", "Hardware acceleration"),
+                                    hw_choices.iter().map(|(_, l, _)| (*l).to_owned()).collect(),
+                                    Some(hw_choices[hw_idx].2.to_owned()),
+                                    hw_idx,
+                                    self.busy(),
+                                    window,
+                                    cx,
+                                    move |this, idx, _, cx| {
+                                        if let Some((hw, _, _)) = hw_choices.get(idx) {
+                                            let settings = this.current_mut();
+                                            settings.hw_accel = *hw;
+                                            if *hw != core::HardwareAccel::Software {
                                                 settings.ten_bit = false;
                                             }
                                             settings.two_pass &= settings.supports_two_pass();
                                             cx.notify();
-                                        },
-                                    )),
-                            );
+                                        }
+                                    },
+                                ),
+                                cx,
+                            ));
                     }
                     let mut opts_row = div().flex().flex_wrap().gap(Space::CARD).child(
                         div()
@@ -5092,108 +5075,79 @@ impl TrialWorkspace {
                         .flex_col()
                         .gap(Space::CONTROL)
                         .min_w_0()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(Space::TIGHT)
-                                .child(
-                                    div()
-                                        .caption()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(self.text(
-                                            "透明通道特效管线 (RGB + Alpha)",
-                                            "Alpha channel VFX pipeline",
-                                        )),
-                                )
-                                .child(self.draggable_segments(
-                                    ("trial-alpha-split", 3),
-                                    alpha_modes
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (m, l))| {
-                                            (m, ui_button::button(("alpha-m", i)).label(l))
-                                        })
-                                        .collect(),
-                                    s.alpha_split,
-                                    window,
-                                    cx,
-                                    |this, m, _, cx| {
-                                        this.current_mut().alpha_split = m;
-                                        if m == core::libff::AlphaSplitMode::PreserveAlphaVp9
-                                            || m == core::libff::AlphaSplitMode::RestoreLeftColorRightAlpha
+                        .child(self.kv_row(
+                            self.text("透明管线", "Alpha VFX"),
+                            self.dropdown(
+                                "trial-alpha-split",
+                                self.text("透明通道特效管线 (RGB + Alpha)", "Alpha channel VFX pipeline"),
+                                alpha_modes.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                alpha_modes
+                                    .iter()
+                                    .position(|(m, _)| *m == s.alpha_split)
+                                    .unwrap_or(0),
+                                self.busy(),
+                                window,
+                                cx,
+                                move |this, idx, _, cx| {
+                                    if let Some((m, _)) = alpha_modes.get(idx) {
+                                        this.current_mut().alpha_split = *m;
+                                        if *m == core::libff::AlphaSplitMode::PreserveAlphaVp9
+                                            || *m
+                                                == core::libff::AlphaSplitMode::RestoreLeftColorRightAlpha
                                         {
                                             this.current_mut().format = Format::Webm;
                                             this.current_mut().codec = core::VideoCodec::Vp9;
                                         }
                                         cx.notify();
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(Space::TIGHT)
-                                .child(
-                                    div()
-                                        .caption()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(self.text(
-                                            "HDR → SDR 电影色调映射",
-                                            "HDR -> SDR filmic tone mapping",
-                                        )),
-                                )
-                                .child(self.draggable_segments(
-                                    ("trial-hdr-tonemap", 4),
-                                    hdr_modes
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (m, l))| {
-                                            (m, ui_button::button(("hdr-tm", i)).label(l))
-                                        })
-                                        .collect(),
-                                    s.hdr_tonemap,
-                                    window,
-                                    cx,
-                                    |this, m, _, cx| {
-                                        this.current_mut().hdr_tonemap = m;
+                                    }
+                                },
+                            ),
+                            cx,
+                        ))
+                        .child(self.kv_row(
+                            self.text("HDR 映射", "HDR→SDR"),
+                            self.dropdown(
+                                "trial-hdr-tonemap",
+                                self.text("HDR → SDR 电影色调映射", "HDR -> SDR filmic tone mapping"),
+                                hdr_modes.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                hdr_modes
+                                    .iter()
+                                    .position(|(m, _)| *m == s.hdr_tonemap)
+                                    .unwrap_or(0),
+                                self.busy(),
+                                window,
+                                cx,
+                                move |this, idx, _, cx| {
+                                    if let Some((m, _)) = hdr_modes.get(idx) {
+                                        this.current_mut().hdr_tonemap = *m;
                                         cx.notify();
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(Space::TIGHT)
-                                .child(
-                                    div()
-                                        .caption()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(self.text(
-                                            "电影色彩风格 (Look) · 实时对比",
-                                            "Cinema Look (live split preview)",
-                                        )),
-                                )
-                                .child(self.draggable_segments(
-                                    ("trial-cinema-look", 3),
-                                    look_modes
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (m, l))| {
-                                            (m, ui_button::button(("look-m", i)).label(l))
-                                        })
-                                        .collect(),
-                                    s.builtin_look,
-                                    window,
-                                    cx,
-                                    |this, m, _, cx| {
-                                        this.current_mut().builtin_look = m;
+                                    }
+                                },
+                            ),
+                            cx,
+                        ))
+                        .child(self.kv_row(
+                            self.text("色彩风格", "Cinema Look"),
+                            self.dropdown(
+                                "trial-cinema-look",
+                                self.text("电影色彩风格 (Look) · 实时对比", "Cinema Look (live split preview)"),
+                                look_modes.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                look_modes
+                                    .iter()
+                                    .position(|(m, _)| *m == s.builtin_look)
+                                    .unwrap_or(0),
+                                self.busy(),
+                                window,
+                                cx,
+                                move |this, idx, _, cx| {
+                                    if let Some((m, _)) = look_modes.get(idx) {
+                                        this.current_mut().builtin_look = *m;
                                         cx.notify();
-                                    },
-                                )),
-                        )
+                                    }
+                                },
+                            ),
+                            cx,
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -5335,40 +5289,29 @@ impl TrialWorkspace {
                             .iter()
                             .min_by_key(|(v, _)| v.abs_diff(cur_speed))
                             .map_or(100, |(v, _)| *v);
-                        trim_body = trim_body.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(Space::TIGHT)
-                                .child(
-                                    div()
-                                        .caption()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(self.text(
-                                            "播放倍速 (音画同步)",
-                                            "Playback speed (A/V sync)",
-                                        )),
-                                )
-                                .child(
-                                    self.draggable_segments(
-                                        ("trial-playback-speed", 6),
-                                        speeds
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, (v, l))| {
-                                                (v, ui_button::button(("spd", i)).label(l))
-                                            })
-                                            .collect(),
-                                        snapped_speed,
-                                        window,
-                                        cx,
-                                        |this, v, _, cx| {
-                                            this.current_mut().speed = f64::from(v) / 100.0;
-                                            cx.notify();
-                                        },
-                                    ),
-                                ),
-                        );
+                        let speed_idx = speeds
+                            .iter()
+                            .position(|(v, _)| *v == snapped_speed)
+                            .unwrap_or(2);
+                        trim_body = trim_body.child(self.kv_row(
+                            self.text("播放倍速", "Speed"),
+                            self.dropdown(
+                                "trial-playback-speed",
+                                self.text("播放倍速 (音画同步)", "Playback speed (A/V sync)"),
+                                speeds.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                speed_idx,
+                                self.busy(),
+                                window,
+                                cx,
+                                move |this, idx, _, cx| {
+                                    if let Some((v, _)) = speeds.get(idx) {
+                                        this.current_mut().speed = f64::from(*v) / 100.0;
+                                        cx.notify();
+                                    }
+                                },
+                            ),
+                            cx,
+                        ));
                     }
                 }
                 if self.mode == Mode::Media {
@@ -5551,9 +5494,19 @@ impl TrialWorkspace {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(header)
             .when_some(modified_strip, |el, strip| el.child(strip))
             .child(panel)
+    }
+
+    fn parameter_content_column(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(Space::CARD)
+            .child(self.parameter_inspector_header(window, cx))
+            .child(self.parameter_inspector_body(window, cx))
     }
     fn row_status(&self, row: &Row) -> String {
         match &row.state {
@@ -5613,9 +5566,10 @@ impl TrialWorkspace {
             .child(div().size(px(6.)).rounded_full().bg(color))
             .child(div().min_w_0().text_ellipsis().child(status))
     }
-    fn playback_button(&self, row: &Row, detail: bool) -> Div {
-        let path = row.input.clone();
-        let label = self.text("在系统播放器中播放原片", "Play source in system player");
+    fn playback_button(&self, row: &Row, detail: bool, cx: &Context<Self>) -> Div {
+        let row_id = row.id;
+        let owner = cx.weak_entity();
+        let label = self.text("软件内播放预览", "Play preview inside FFCraft");
         let id = if detail { "details-play" } else { "row-play" };
         div()
             .absolute()
@@ -5624,16 +5578,18 @@ impl TrialWorkspace {
             .items_center()
             .justify_center()
             .child(
-                ui_button::button((id, row.id))
+                ui_button::button((id, row_id))
                     .icon(IconName::Play)
-                    .accessibility_id(format!("trial.{id}.{}", row.id))
+                    .accessibility_id(format!("trial.{id}.{row_id}"))
                     .accessibility_label(label)
                     .tooltip(label)
                     .secondary()
                     .rounded_full()
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        cx.open_with_system(&path);
+                        let _ = owner.update(cx, |this, cx| {
+                            this.open_source_in_theater(row_id, window, cx);
+                        });
                     }),
             )
     }
@@ -5735,7 +5691,7 @@ impl TrialWorkspace {
             })
             .when(
                 show_play && !is_processing && self.mode != Mode::Image && self.mode != Mode::Pdf,
-                |el| el.child(self.playback_button(row, false)),
+                |el| el.child(self.playback_button(row, false, cx)),
             )
     }
     fn run_turns(&self, cx: &App) -> f32 {
@@ -6166,12 +6122,23 @@ impl Render for SettingsPanel {
             t
         };
         let section_alpha = (0.25 + 0.75 * section_t) * context_opacity;
-        let settings_scroll = scroll_handle("settings-scroll-position", window, cx);
+        let section_scroll_id = match active.map(|item| item.0) {
+            Some(Appearance) => "settings-scroll-appearance",
+            Some(Language) => "settings-scroll-language",
+            Some(Output) => "settings-scroll-output",
+            Some(Tasks) => "settings-scroll-tasks",
+            Some(Activity) => "settings-scroll-activity",
+            Some(Cli) => "settings-scroll-cli",
+            Some(About) => "settings-scroll-about",
+            None => "settings-scroll-empty",
+        };
+        let settings_scroll = scroll_handle(section_scroll_id, window, cx);
         let mut content = div()
             .id("trial-settings-content")
             .track_scroll(&settings_scroll)
             .flex()
             .flex_1()
+            .size_full()
             .min_w_0()
             .min_h_0()
             .flex_col()
@@ -6217,6 +6184,8 @@ impl Render for SettingsPanel {
             .child(
                 div()
                     .relative()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -7078,7 +7047,7 @@ impl TrialWorkspace {
                                         .left_0()
                                         .w_full()
                                         .h(px(132.))
-                                        .child(self.playback_button(row, true)),
+                                        .child(self.playback_button(row, true, cx)),
                                 )
                             }),
                     )
@@ -10215,15 +10184,14 @@ impl TrialWorkspace {
         header
     }
 
-    fn output_and_console_column(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let cli_scroll = scroll_handle("cli-scroll-position", window, cx);
+    fn output_target_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let dark = cx.theme().mode.is_dark();
         let card_bg = if dark {
-            gpui_kit::Hsla::from(gpui_kit::rgb(0x20242c))
+            gpui_kit::Hsla::from(gpui_kit::rgb(0x1c2028))
         } else {
-            gpui_kit::Hsla::from(gpui_kit::rgb(0xf6f8fc))
+            gpui_kit::Hsla::from(gpui_kit::rgb(0xffffff))
         };
-        let card_border = cx.theme().border.opacity(if dark { 0.65 } else { 0.68 });
+        let card_border = cx.theme().border.opacity(if dark { 0.85 } else { 0.80 });
 
         let selected_row = self
             .selected
@@ -10272,7 +10240,6 @@ impl TrialWorkspace {
             .accessibility_id("trial.output-settings")
             .flex()
             .flex_col()
-            .gap(Space::CONTROL)
             .p(px(12.))
             .rounded(Radius::CONTROL)
             .bg(card_bg)
@@ -10284,15 +10251,23 @@ impl TrialWorkspace {
             })
             .child(
                 div()
+                    .id("trial-toggle-output-opts")
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(Space::TIGHT)
+                    .cursor_pointer()
+                    .rounded(Radius::CONTROL)
+                    .py(px(1.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_section("sec-output-settings", cx);
+                    }))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(Space::TIGHT)
+                            .min_w_0()
                             .child(Icon::new(IconName::FolderOpen).size(px(14.)))
                             .child(
                                 div()
@@ -10318,36 +10293,26 @@ impl TrialWorkspace {
                             }),
                     )
                     .child(
-                        ui_button::button("trial-toggle-output-opts")
-                            .ghost()
-                            .h(px(24.))
-                            .px(px(6.))
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .flex_shrink_0()
                             .caption()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_section("sec-output-settings", cx);
-                            }))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.text("目录与命名", "Folder & naming"))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
+                                Icon::new(IconName::ChevronDown)
+                                    .size(px(13.))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(if output_expanded {
-                                        self.text("收起目录设置", "Hide options")
-                                    } else {
-                                        self.text("自定义目录与命名", "Folder & naming")
-                                    })
-                                    .child(
-                                        Icon::new(IconName::ChevronDown)
-                                            .size(px(12.))
-                                            .rotate(gpui_kit::radians(out_chev_rot)),
-                                    ),
+                                    .rotate(gpui_kit::radians(out_chev_rot)),
                             ),
                     ),
             )
             .when_some(planned_name, |el, name| {
                 el.child(
                     div()
+                        .mt(Space::CONTROL)
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -10384,14 +10349,19 @@ impl TrialWorkspace {
                 )
             });
 
-        if let Some((out_prog, out_alpha, measure)) =
-            motion::collapse_progress("trial-output-opts-body", output_expanded, window, cx)
-        {
+        if let Some((out_prog, out_alpha, measure)) = motion::collapse_progress_with_hint(
+            "trial-output-opts-body",
+            output_expanded,
+            Some(px(138.)),
+            window,
+            cx,
+        ) {
             let output_fields = div()
+                .pt(Space::CONTROL)
                 .flex()
                 .flex_col()
                 .gap(Space::CONTROL)
-                .pt(px(2.))
+                .min_w_0()
                 .child(
                     div()
                         .flex()
@@ -10458,22 +10428,138 @@ impl TrialWorkspace {
                 out_prog,
                 out_alpha,
                 &measure,
-                px(8.),
+                px(0.),
                 output_fields,
             ));
         }
 
-        let mut col = div()
+        output_card
+    }
+
+    fn center_stage_placeholder(&self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let dark = cx.theme().mode.is_dark();
+        let card_bg = if dark {
+            gpui_kit::Hsla::from(gpui_kit::rgb(0x1c2028))
+        } else {
+            gpui_kit::Hsla::from(gpui_kit::rgb(0xffffff))
+        };
+        let primary_fg = if dark {
+            cx.theme().sidebar_primary_foreground
+        } else {
+            cx.theme().primary
+        };
+        let (title, hint, icon_el): (&'static str, &'static str, gpui_kit::AnyElement) =
+            match self.mode {
+                Mode::Media => (
+                    self.text("实时对比预览舞台", "Live comparison stage"),
+                    self.text(
+                        "拖入视频或点击添加文件，即可在软件内 60fps 播放、分屏对比画质并实时试压 5 秒",
+                        "Drop or add videos for built-in 60fps playback, split comparison, and 5s test clips",
+                    ),
+                    Icon::new(IconName::Play).size(px(22.)).into_any_element(),
+                ),
+                Mode::Audio => (
+                    self.text("音频波形与响度舞台", "Audio waveform & loudness stage"),
+                    self.text(
+                        "添加音频文件后，可在此实时预览波形对比、峰值/均值响度及内置无损听感切换",
+                        "Add audio files to preview live waveforms, loudness metrics, and instant A/B listening",
+                    ),
+                    Icon::new(IconName::Mic).size(px(22.)).into_any_element(),
+                ),
+                Mode::Image => (
+                    self.text("图片画质与体积对比舞台", "Image quality & size stage"),
+                    self.text(
+                        "添加图片后，右侧调整格式或质量时可在此实时分屏对比细节并测算真实输出体积",
+                        "Add images to compare before/after details and measure real output byte size live",
+                    ),
+                    ui_button::image_icon().size(px(22.)).into_any_element(),
+                ),
+                Mode::Pdf => (
+                    self.text("PDF 页面预览舞台", "PDF page preview stage"),
+                    self.text(
+                        "添加 PDF 或图片文件后，可在此逐页预览排版、旋转、水印及压缩效果",
+                        "Add PDF or image files to preview pages, rotation, watermarks, and compression",
+                    ),
+                    Icon::new(IconName::FileText)
+                        .size(px(22.))
+                        .into_any_element(),
+                ),
+            };
+        div()
             .w_full()
             .min_w_0()
+            .min_h(px(248.))
+            .p(Space::PANEL)
+            .rounded(Radius::PANEL)
+            .bg(card_bg)
+            .border_1()
+            .border_color(cx.theme().border.opacity(if dark { 0.85 } else { 0.78 }))
             .flex()
             .flex_col()
+            .items_center()
+            .justify_center()
             .gap(Space::CARD)
-            .when_some(self.preview_stage(false, window, cx), |el, stage| {
-                el.child(stage)
-            })
-            .child(output_card);
+            .child(
+                div()
+                    .size(px(46.))
+                    .rounded(Radius::PANEL)
+                    .bg(cx.theme().primary.opacity(if dark { 0.16 } else { 0.10 }))
+                    .text_color(primary_fg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon_el),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.))
+                    .max_w(px(380.))
+                    .child(
+                        div()
+                            .body_text()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .caption()
+                            .text_center()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(hint),
+                    ),
+            )
+            .child(
+                action("trial-stage-empty-add", Treatment::Secondary, cx)
+                    .icon(ui_button::plus())
+                    .label(self.text("添加文件开始预览", "Add files to preview"))
+                    .disabled(self.busy())
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.prompt(false, false, window, cx)),
+                    ),
+            )
+    }
 
+    fn developer_console_drawer(
+        &self,
+        docked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let cli_scroll = scroll_handle("cli-scroll-position", window, cx);
+        let dark = cx.theme().mode.is_dark();
+        let primary_fg = if dark {
+            cx.theme().sidebar_primary_foreground
+        } else {
+            cx.theme().primary
+        };
+        let drawer_bg = if dark {
+            gpui_kit::Hsla::from(gpui_kit::rgb(0x191d24))
+        } else {
+            gpui_kit::Hsla::from(gpui_kit::rgb(0xfafbfd))
+        };
         let console_open = self.console_open;
         let console_chev_t = motion::value_asymmetric(
             "trial-console-open-chev",
@@ -10493,85 +10579,110 @@ impl TrialWorkspace {
             console_chev_t * std::f32::consts::PI
         };
 
-        let mut console_card = div()
-            .flex()
-            .flex_col()
-            .gap(Space::CONTROL)
-            .p(px(12.))
-            .rounded(Radius::CONTROL)
-            .bg(card_bg)
-            .border_1()
-            .border_color(card_border)
-            .child(
-                div()
-                    .id("trial-command-preview-header")
-                    .role(Role::Group)
-                    .accessibility_id("trial.command-preview-header")
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(Space::TIGHT)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.console_open = !this.console_open;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(Space::TIGHT)
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .size(px(7.))
-                                    .rounded_full()
-                                    .flex_none()
-                                    .bg(cx.theme().success),
-                            )
-                            .child(
-                                div()
-                                    .caption()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.text("开发者控制台", "Developer console")),
-                            )
-                            .when(!console_open, |el| {
-                                el.child(
+        let mut drawer =
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .bg(drawer_bg)
+                .when(docked, |el| {
+                    el.border_t_1()
+                        .border_color(cx.theme().border.opacity(if dark { 0.90 } else { 0.85 }))
+                        .px(Space::PANEL)
+                        .py(px(7.))
+                })
+                .when(!docked, |el| {
+                    el.p(px(12.))
+                        .rounded(Radius::CONTROL)
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(if dark { 0.85 } else { 0.80 }))
+                })
+                .child(
+                    div()
+                        .id("trial-command-preview-header")
+                        .role(Role::Group)
+                        .accessibility_id("trial.command-preview-header")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(Space::TIGHT)
+                        .cursor_pointer()
+                        .rounded(Radius::CONTROL)
+                        .py(px(2.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.console_open = !this.console_open;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(Space::TIGHT)
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .flex_none()
+                                        .bg(cx.theme().success),
+                                )
+                                .child(
                                     div()
                                         .caption()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(self.text("开发者控制台", "Developer console")),
+                                )
+                                .when(!self.mcp_events.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(5.))
+                                            .rounded_full()
+                                            .bg(cx.theme().primary.opacity(if dark {
+                                                0.20
+                                            } else {
+                                                0.12
+                                            }))
+                                            .text_color(primary_fg)
+                                            .text_size(px(10.))
+                                            .child(format!("MCP {}", self.mcp_events.len())),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .caption()
                                         .truncate()
+                                        .max_w(px(180.))
+                                        .text_color(cx.theme().muted_foreground)
                                         .child(self.text(
-                                            "ffc 命令 / MCP 输出 / 终端",
+                                            "ffc 命令 / MCP / 终端",
                                             "ffc CLI / MCP / Terminal",
                                         )),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .flex_shrink_0()
-                            .caption()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if console_open {
-                                self.text("收起", "Hide")
-                            } else {
-                                self.text("展开", "Open")
-                            })
-                            .child(
-                                Icon::new(IconName::ChevronDown)
-                                    .size(px(12.))
-                                    .rotate(gpui_kit::radians(console_chev_rot)),
-                            ),
-                    ),
-            );
+                                .child(
+                                    Icon::new(IconName::ChevronUp)
+                                        .size(px(13.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .rotate(gpui_kit::radians(console_chev_rot)),
+                                ),
+                        ),
+                );
 
-        if let Some((c_prog, c_alpha, measure)) =
-            motion::collapse_progress("trial-console-panel-body", console_open, window, cx)
-        {
+        if let Some((c_prog, c_alpha, measure)) = motion::collapse_progress_with_hint(
+            "trial-console-panel-body",
+            console_open,
+            Some(px(224.)),
+            window,
+            cx,
+        ) {
             let cli_t = motion::value_asymmetric(
                 "trial-cli-expand-t",
                 self.cli_expanded,
@@ -10581,57 +10692,37 @@ impl TrialWorkspace {
                 cx,
             );
             let cli_h = if self.console_tab == ConsoleTab::Terminal {
-                motion::px_lerp(px(88.), px(192.), cli_t)
+                motion::px_lerp(px(92.), px(196.), cli_t)
             } else {
                 motion::px_lerp(px(104.), px(216.), cli_t)
             };
-            let console_tabs = [
-                (
-                    ConsoleTab::FftCommand,
-                    "console-tab-fft",
-                    self.text("ffc 命令", "ffc CLI"),
-                ),
-                (
-                    ConsoleTab::McpLog,
-                    "console-tab-mcp",
-                    self.text("MCP 输出", "MCP log"),
-                ),
-                (
-                    ConsoleTab::Terminal,
-                    "console-tab-term",
-                    self.text("终端", "Terminal"),
-                ),
-            ];
-            let tab_bar = self.draggable_segments(
-                ("trial-console-tabs", 3),
-                console_tabs
-                    .into_iter()
-                    .map(|(tab, id, label)| {
-                        let badge = (tab == ConsoleTab::McpLog && !self.mcp_events.is_empty())
-                            .then(|| self.mcp_events.len().to_string());
-                        let btn = ui_button::button(id).child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(4.))
-                                .caption()
-                                .child(label)
-                                .when_some(badge, |el, count| {
-                                    el.child(
-                                        div()
-                                            .px(px(4.))
-                                            .rounded_full()
-                                            .bg(cx.theme().primary.opacity(0.18))
-                                            .text_color(primary_fg)
-                                            .text_size(px(10.))
-                                            .child(count),
-                                    )
-                                }),
-                        );
-                        (tab, btn)
-                    })
-                    .collect(),
+            let mcp_badge =
+                (!self.mcp_events.is_empty()).then(|| self.mcp_events.len().to_string());
+            let tab_bar = self.underline_tabs(
+                "trial-console-tabs",
+                vec![
+                    (
+                        ConsoleTab::FftCommand,
+                        "console-tab-fft",
+                        self.text("ffc 命令", "ffc CLI"),
+                        false,
+                        None,
+                    ),
+                    (
+                        ConsoleTab::McpLog,
+                        "console-tab-mcp",
+                        self.text("MCP 输出", "MCP log"),
+                        false,
+                        mcp_badge,
+                    ),
+                    (
+                        ConsoleTab::Terminal,
+                        "console-tab-term",
+                        self.text("终端", "Terminal"),
+                        false,
+                        None,
+                    ),
+                ],
                 self.console_tab,
                 window,
                 cx,
@@ -10666,8 +10757,8 @@ impl TrialWorkspace {
                             .gap(px(4.))
                             .text_color(cx.theme().muted_foreground)
                             .child(self.text(
-                                "暂无 MCP 调用记录。当 Codex / Claude / Cursor 调用 ffc mcp 工具时，此处实时展示每次请求与输出摘要。",
-                                "No MCP events yet. Tool calls from Codex / Claude / Cursor via `ffc mcp` appear here live.",
+                                "暂无 MCP 调用记录。当 Codex / Claude / Cursor 调用 ffcraft-mcp 工具时，此处实时展示每次请求与输出摘要。",
+                                "No MCP events yet. Tool calls from Codex / Claude / Cursor via `ffcraft-mcp` appear here live.",
                             ))
                             .into_any_element()
                     } else {
@@ -10926,24 +11017,26 @@ impl TrialWorkspace {
             }
 
             let expanded_inner = div()
+                .pt(Space::TIGHT)
+                .pb(if docked { px(4.) } else { px(0.) })
                 .flex()
                 .flex_col()
                 .gap(Space::CONTROL)
+                .min_w_0()
                 .child(tab_bar)
                 .child(console_box)
                 .child(console_actions);
-            console_card = console_card.child(motion::wrap_collapse(
+            drawer = drawer.child(motion::wrap_collapse(
                 console_open,
                 c_prog,
                 c_alpha,
                 &measure,
-                px(8.),
+                px(0.),
                 expanded_inner,
             ));
         }
 
-        col = col.child(console_card);
-        col
+        drawer
     }
 
     fn detail_workbench_panel(
@@ -10959,46 +11052,8 @@ impl TrialWorkspace {
             Mode::Pdf => "work-scroll-pdf",
         };
         let work_scroll = scroll_handle(work_scroll_id, window, cx);
-        let two_column_body = wide && self.workbench_width.get() >= scaled_px(760.);
-
-        let params_col = self.parameter_content_column(window, cx);
-        let right_col = self.output_and_console_column(window, cx);
-
-        let columns = if two_column_body {
-            div()
-                .flex()
-                .items_start()
-                .gap(Space::PANEL)
-                .w_full()
-                .min_w_0()
-                .child(div().flex_1().min_w(px(330.)).child(params_col))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(330.))
-                        .max_w(px(480.))
-                        .child(right_col),
-                )
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap(Space::CARD)
-                .w_full()
-                .min_w_0()
-                .child(params_col)
-                .child(right_col)
-        };
-
-        let body_content = div()
-            .flex()
-            .flex_col()
-            .gap(Space::CARD)
-            .px(Space::PANEL)
-            .py(Space::CARD)
-            .w_full()
-            .min_w_0()
-            .child(columns);
+        let stage_scroll = scroll_handle("trial-stage-scroll-pos", window, cx);
+        let two_column_body = wide && self.workbench_width.get() >= scaled_px(700.);
 
         let workbench_measured = self.workbench_width.clone();
         let panel = div()
@@ -11006,7 +11061,7 @@ impl TrialWorkspace {
             .flex()
             .flex_col()
             .min_w_0()
-            .bg(Surface::Files.background(cx))
+            .bg(Surface::Stage.background(cx))
             .when(wide, |el| {
                 el.h_full()
                     .min_h_0()
@@ -11025,35 +11080,207 @@ impl TrialWorkspace {
             })
             .child(self.active_target_banner(wide, window, cx));
 
-        if wide {
+        if two_column_body {
+            // Scheme A: Center main stage (fixed live preview + output target + bottom docked
+            // collapsible developer console drawer) | 1px draggable divider | Rightmost tinted
+            // Parameters Inspector (sticky header + independent vertical scroll).
+            let stage_content = div()
+                .flex()
+                .flex_col()
+                .gap(Space::CARD)
+                .px(Space::PANEL)
+                .py(Space::CARD)
+                .w_full()
+                .min_w_0()
+                .child(self.preview_stage(false, window, cx).unwrap_or_else(|| {
+                    self.center_stage_placeholder(window, cx).into_any_element()
+                }))
+                .child(self.output_target_card(window, cx));
+
+            let stage_bg_solid = Surface::Stage
+                .background(cx)
+                .as_solid()
+                .unwrap_or(cx.theme().background);
+            let center_stage = div()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .bg(Surface::Stage.background(cx))
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("trial-stage-scroll")
+                                .track_scroll(&stage_scroll)
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(stage_content),
+                        )
+                        .child(scroll_edges(stage_scroll.clone(), stage_bg_solid))
+                        .vertical_scrollbar(&stage_scroll),
+                )
+                .child(self.developer_console_drawer(true, window, cx));
+
+            let inspector_bg_solid = Surface::Files
+                .background(cx)
+                .as_solid()
+                .unwrap_or(cx.theme().colors.list);
+            let show_media_tabs = self.mode == Mode::Media
+                && !self.current().format.audio_only()
+                && self.current().format != Format::Gif;
+            let inspector_header = div()
+                .flex_none()
+                .w_full()
+                .px(px(14.))
+                .pt(Space::CARD)
+                .when(!show_media_tabs, |el| {
+                    el.pb(Space::CONTROL)
+                        .border_b_1()
+                        .border_color(cx.theme().border.opacity(0.75))
+                })
+                .child(self.parameter_inspector_header(window, cx));
+            let inspector_body = div()
+                .px(px(14.))
+                .py(Space::CARD)
+                .w_full()
+                .min_w_0()
+                .child(self.parameter_inspector_body(window, cx));
+            let right_inspector = div()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .bg(Surface::Files.background(cx))
+                .child(inspector_header)
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("trial-work-scroll")
+                                .track_scroll(&work_scroll)
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(inspector_body),
+                        )
+                        .child(scroll_edges(work_scroll.clone(), inspector_bg_solid))
+                        .vertical_scrollbar(&work_scroll),
+                );
+
             panel.child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id("trial-work-scroll")
-                            .track_scroll(&work_scroll)
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(body_content),
-                    )
-                    .child(scroll_edges(
-                        work_scroll.clone(),
-                        Surface::Files
-                            .background(cx)
-                            .as_solid()
-                            .unwrap_or(cx.theme().colors.list),
-                    ))
-                    .vertical_scrollbar(&work_scroll),
+                div().flex().flex_1().min_w_0().min_h_0().child(
+                    h_resizable("trial-workbench-split")
+                        .with_handle_appearance(Rc::new(|handle, window, cx| {
+                            let target = match handle.state() {
+                                ResizeHandleState::Idle => 0.0,
+                                ResizeHandleState::Hovered => 0.70,
+                                ResizeHandleState::Pressed | ResizeHandleState::Dragging => 1.0,
+                            };
+                            let reveal = motion::value(
+                                "trial-inspector-divider-grip",
+                                target,
+                                motion::ROW,
+                                window,
+                                cx,
+                            );
+                            Some(
+                                div()
+                                    .w(px(1.))
+                                    .h_full()
+                                    .bg(cx.theme().border.opacity(0.90))
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .ml(px(-1.))
+                                            .w(px(3.))
+                                            .h(px(16. + 32. * reveal))
+                                            .rounded_full()
+                                            .bg(cx.theme().primary)
+                                            .opacity(reveal),
+                                    )
+                                    .into_any_element(),
+                            )
+                        }))
+                        .child(
+                            resizable_panel()
+                                .size_range(px(340.)..Pixels::MAX)
+                                .child(center_stage),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size(px(368.))
+                                .size_range(px(316.)..px(480.))
+                                .flex_none()
+                                .child(right_inspector),
+                        ),
+                ),
             )
         } else {
-            panel.child(body_content)
+            let body_content = div()
+                .flex()
+                .flex_col()
+                .gap(Space::CARD)
+                .px(Space::PANEL)
+                .py(Space::CARD)
+                .w_full()
+                .min_w_0()
+                .when_some(self.preview_stage(false, window, cx), |el, stage| {
+                    el.child(stage)
+                })
+                .child(self.parameter_content_column(window, cx))
+                .child(self.output_target_card(window, cx))
+                .child(self.developer_console_drawer(false, window, cx));
+
+            if wide {
+                panel.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("trial-work-scroll")
+                                .track_scroll(&work_scroll)
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(body_content),
+                        )
+                        .child(scroll_edges(
+                            work_scroll.clone(),
+                            Surface::Stage
+                                .background(cx)
+                                .as_solid()
+                                .unwrap_or(cx.theme().background),
+                        ))
+                        .vertical_scrollbar(&work_scroll),
+                )
+            } else {
+                panel.child(body_content)
+            }
         }
     }
 
@@ -11677,11 +11904,10 @@ impl TrialWorkspace {
             .saturating_duration_since(self.file_drag_started_at)
             .as_secs_f32();
         let phase_px = if reduce_motion { 0.0 } else { elapsed * 48.0 };
-        let float_y = if reduce_motion {
-            gpui_kit::px(0.)
-        } else {
-            gpui_kit::px(-3.5 * (elapsed * 3.4).sin() * amount)
-        };
+        // Use the exact same smooth GPU antialiased `PathBuilder::stroke` + `arc_to` pipeline as
+        // the surrounding marching-ants border (`turns` moving continuously along a 30px circle),
+        // keeping the center FolderOpen icon completely crisp with zero integer pixel stepping.
+        let orbital_turns = if reduce_motion { 0.0 } else { elapsed * 0.38 };
         let lift_y = if reduce_motion {
             gpui_kit::px(0.)
         } else {
@@ -11769,22 +11995,68 @@ impl TrialWorkspace {
                         .child(
                             div()
                                 .relative()
-                                .top(float_y)
-                                .size(px(48.))
-                                .rounded_full()
-                                .bg(primary.opacity(if dark { 0.20 } else { 0.12 }))
-                                .border_1()
-                                .border_color(primary.opacity(0.38))
+                                .size(px(66.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(Icon::new(IconName::FolderOpen).size(px(24.)).text_color(
-                                    if dark {
-                                        cx.theme().sidebar_primary_foreground
-                                    } else {
-                                        primary
-                                    },
-                                )),
+                                .child(
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |bounds, _, window, _| {
+                                            let center = bounds.center();
+                                            let r = px(30.);
+                                            let on_ring = |turn: f32| {
+                                                let angle = turn * std::f32::consts::TAU;
+                                                point(
+                                                    center.x + r * angle.cos(),
+                                                    center.y + r * angle.sin(),
+                                                )
+                                            };
+                                            let mut path = gpui_kit::PathBuilder::stroke(px(2.1));
+                                            for dash in 0..8 {
+                                                let from = orbital_turns + dash as f32 / 8.;
+                                                path.move_to(on_ring(from));
+                                                path.arc_to(
+                                                    point(r, r),
+                                                    px(0.),
+                                                    false,
+                                                    true,
+                                                    on_ring(from + 0.072),
+                                                );
+                                            }
+                                            if let Ok(built) = path.build() {
+                                                window.paint_path(
+                                                    built,
+                                                    primary.opacity(
+                                                        (if dark { 0.88 } else { 0.82 }) * amount,
+                                                    ),
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(48.))
+                                        .rounded_full()
+                                        .bg(primary.opacity(if dark { 0.20 } else { 0.12 }))
+                                        .border_1()
+                                        .border_color(primary.opacity(0.36))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(IconName::FolderOpen)
+                                                .size(px(24.))
+                                                .text_color(if dark {
+                                                    cx.theme().sidebar_primary_foreground
+                                                } else {
+                                                    primary
+                                                }),
+                                        ),
+                                ),
                         )
                         .child(
                             div()

@@ -158,6 +158,7 @@ pub(crate) enum Surface {
     Canvas,
     Chrome,
     Sheet,
+    Stage,
     Files,
     QueueWell,
     Command,
@@ -171,7 +172,8 @@ impl Surface {
             Self::Canvas => theme.background.into(),
             Self::Chrome => theme.sidebar.into(),
             Self::Sheet => (if dark { rgb(0x1f232b) } else { rgb(0xffffff) }).into(),
-            Self::Files => theme.colors.list.into(),
+            Self::Stage => (if dark { rgb(0x14171c) } else { rgb(0xf3f6fb) }).into(),
+            Self::Files => (if dark { rgb(0x1c2028) } else { rgb(0xffffff) }).into(),
             Self::QueueWell => (if dark { rgb(0x1b1e25) } else { rgb(0xe9eef6) }).into(),
             Self::Command => theme.tab_bar_segmented.into(),
         }
