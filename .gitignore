@@ -1,0 +1,61 @@
+# Build output
+bin/
+!/crates/core/src/bin/
+!/crates/core/src/bin/*.rs
+!/apps/cli/src/bin/
+!/apps/cli/src/bin/*.rs
+obj/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+[Aa][Rr][Mm]/
+[Aa][Rr][Mm]64/
+
+# Tests and coverage
+[Tt]est[Rr]esult*/
+coverage*.json
+coverage*.xml
+coverage*.info
+*.coverage
+*.coveragexml
+
+# Logs
+*.log
+[Ll]og/
+[Ll]ogs/
+
+# Editor files
+.idea/
+_ReSharper*/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.sln.iml
+
+# Temporary files
+*~
+*.swp
+*.tmp
+*.cache
+*.bak
+
+# Database files
+*.mdf
+*.ldf
+*.ndf
+
+# Editor and package output
+publish/
+dist/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+
+# Rust build and Python diagnostic cache
+/target/
+__pycache__/
+*.pyc

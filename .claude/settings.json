@@ -1,0 +1,39 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(/.env)",
+      "Read(/.env.local)",
+      "Read(.env)",
+      "Edit(/.agents/hooks.json)",
+      "Edit(/.claude/settings.json)",
+      "Edit(/.claude/settings.local.json)",
+      "Edit(/.claude/hooks/**)",
+      "Edit(/scripts/rust/check.ps1)",
+      "Edit(/scripts/rust/hook-*.ps1)",
+      "Edit(/REVIEW.md)",
+      "Edit(/.github/CODEOWNERS)",
+      "Bash(git * --hard*)",
+      "Bash(git clean *)",
+      "Bash(git checkout -- *)",
+      "Bash(git restore *)",
+      "Bash(git stash drop *)",
+      "Bash(git push --force*)",
+      "Bash(git push -f *)",
+      "Bash(gh pr merge *)",
+      "Bash(gh api *merge*)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .claude/hooks/on-stop.ps1",
+            "timeout": 180
+          }
+        ]
+      }
+    ]
+  }
+}

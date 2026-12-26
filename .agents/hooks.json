@@ -1,0 +1,27 @@
+{
+  "workspace-safety-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ../scripts/rust/hook-pre-tool.ps1",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "workspace-stop-verify": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ../scripts/rust/hook-on-stop.ps1",
+        "timeout": 180
+      }
+    ]
+  }
+}

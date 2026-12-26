@@ -1,0 +1,29 @@
+[workspace]
+members = ["apps/desktop", "apps/cli", "crates/ui", "crates/core", "crates/libff", "crates/windows-process"]
+default-members = ["apps/desktop"]
+resolver = "2"
+
+[workspace.package]
+version = "1.11.0"
+edition = "2024"
+rust-version = "1.99"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+gpui-kit = "=0.7.1"
+ffcraft-ui = { path = "crates/ui" }
+ffcraft-core = { path = "crates/core" }
+libff = { path = "crates/libff" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+
+[profile.dev]
+debug = "limited"

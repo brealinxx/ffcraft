@@ -1,0 +1,29 @@
+[package]
+name = "ffcraft-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["native-ffmpeg"]
+native-ffmpeg = ["ffcraft-core/native-ffmpeg"]
+
+[dependencies]
+chrono = "0.4"
+dirs = "6"
+serde_json.workspace = true
+serde = { version = "1", features = ["derive"] }
+tempfile = "=3.27.0"
+gpui-kit.workspace = true
+ffcraft-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+ffcraft-windows-process = { path = "../windows-process" }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+# Protect verification harnesses, CI definitions, review policies, and high-risk boundaries.
+/.github/                      @brealinxx
+/.agents/                      @brealinxx
+/.claude/                      @brealinxx
+/AGENTS.md                     @brealinxx
+/CLAUDE.md                     @brealinxx
+/REVIEW.md                     @brealinxx
+/scripts/rust/check.ps1        @brealinxx
+/scripts/rust/hook-*.ps1       @brealinxx
+/crates/windows-process/       @brealinxx
+/Cargo.toml                    @brealinxx
+/Cargo.lock                    @brealinxx

@@ -1,0 +1,24 @@
+[package]
+name = "ffcraft-cli"
+default-run = "ffcraft-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["native-ffmpeg"]
+native-ffmpeg = ["ffcraft-core/native-ffmpeg"]
+
+[dependencies]
+ffcraft-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ctrlc = { version = "3.5", features = ["termination"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[lints]
+workspace = true

@@ -1,0 +1,68 @@
+--- a/libavcodec/libvpxenc.c
++++ b/libavcodec/libvpxenc.c
+@@ -42,6 +42,7 @@
+ #include "libavutil/common.h"
+ #include "libavutil/cpu.h"
+ #include "libavutil/fifo.h"
++#include "libavutil/file_open.h"
+ #include "libavutil/internal.h"
+ #include "libavutil/intreadwrite.h"
+ #include "libavutil/mathematics.h"
+@@ -86,6 +87,8 @@ typedef struct VPxEncoderContext {
+     uint8_t is_alpha;
+     struct vpx_fixed_buf twopass_stats;
+     unsigned twopass_stats_size;
++    char *libff_stats_file;
++    char *libff_stats_in;
+     int deadline; //i.e., RT/GOOD/BEST
+     uint64_t sse[4];
+     int have_sse; /**< true if we have pending sse[] */
+@@ -1190,12 +1193,13 @@ static av_cold int vpx_init(AVCodecContext *avctx,
+     else if (enccfg.g_pass == VPX_RC_LAST_PASS) {
+         int decode_size, ret;
+
+-        if (!avctx->stats_in) {
++        const char *stats = ctx->libff_stats_in ? ctx->libff_stats_in : avctx->stats_in;
++        if (!stats) {
+             av_log(avctx, AV_LOG_ERROR, "No stats file for second pass\n");
+             return AVERROR_INVALIDDATA;
+         }
+
+-        ctx->twopass_stats.sz  = strlen(avctx->stats_in) * 3 / 4;
++        ctx->twopass_stats.sz  = strlen(stats) * 3 / 4;
+         ret = av_reallocp(&ctx->twopass_stats.buf, ctx->twopass_stats.sz);
+         if (ret < 0) {
+             av_log(avctx, AV_LOG_ERROR,
+@@ -1204,7 +1208,7 @@ static av_cold int vpx_init(AVCodecContext *avctx,
+             ctx->twopass_stats.sz = 0;
+             return ret;
+         }
+-        decode_size = av_base64_decode(ctx->twopass_stats.buf, avctx->stats_in,
++        decode_size = av_base64_decode(ctx->twopass_stats.buf, stats,
+                                        ctx->twopass_stats.sz);
+         if (decode_size < 0) {
+             av_log(avctx, AV_LOG_ERROR, "Stat buffer decode failed\n");
+@@ -1974,6 +1978,14 @@ static int vpx_encode(AVCodecContext *avctx, AVPacket *pkt,
+         }
+         av_base64_encode(avctx->stats_out, b64_size, ctx->twopass_stats.buf,
+                          ctx->twopass_stats.sz);
++        if (ctx->libff_stats_file) {
++            FILE *file = avpriv_fopen_utf8(ctx->libff_stats_file, "wb");
++            if (!file)
++                return AVERROR(errno);
++            int failed = fputs(avctx->stats_out, file) == EOF;
++            if (fclose(file) || failed)
++                return AVERROR(EIO);
++        }
+     } else if (enccfg->ts_number_layers > 1 && ctx->ts_layer_flags) {
+         ctx->current_temporal_idx = (ctx->current_temporal_idx + 1) % enccfg->ts_periodicity;
+     }
+@@ -1986,6 +1998,8 @@ static int vpx_encode(AVCodecContext *avctx, AVPacket *pkt,
+ #define VE AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
+
+ #define COMMON_OPTIONS \
++    { "libff-stats-file", "Write completed first-pass stats", OFFSET(libff_stats_file), AV_OPT_TYPE_STRING, {.str=NULL}, 0, 0, VE }, \
++    { "libff-stats-in", "Base64 stats from first pass", OFFSET(libff_stats_in), AV_OPT_TYPE_STRING, {.str=NULL}, 0, 0, VE }, \
+     { "lag-in-frames",   "Number of frames to look ahead for " \
+                          "alternate reference frame selection",    OFFSET(lag_in_frames),   AV_OPT_TYPE_INT, {.i64 = -1},      -1,      INT_MAX, VE}, \
+     { "arnr-maxframes",  "altref noise reduction max frame count", OFFSET(arnr_max_frames), AV_OPT_TYPE_INT, {.i64 = -1},      -1,      INT_MAX, VE}, \

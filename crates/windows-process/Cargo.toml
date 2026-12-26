@@ -1,0 +1,23 @@
+[package]
+name = "ffcraft-windows-process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+dunce = "1"
+winreg = { version = "0.56", features = ["transactions"] }
+raw-window-handle = "0.6.2"
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "=0.61.2"
+features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell_Common"]
+
+# The only local unsafe boundary: owning Win32 Job and thread handles.
+# Other workspace crates retain unsafe_code=forbid.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
