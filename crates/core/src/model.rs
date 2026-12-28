@@ -1218,8 +1218,20 @@ impl Settings {
             || !self.text_watermark_opacity.is_finite()
             || !(0.05..=1.0).contains(&self.text_watermark_opacity)
             || !(10..=240).contains(&self.text_watermark_font_size)
+            || self.watermark_margin_px > 512
+            || self.text_watermark_margin_px > 512
+            || self.subtitle_margin_v > 512
+            || !self.lut_intensity.is_finite()
+            || !(0.0..=1.0).contains(&self.lut_intensity)
+            || self.texture.alpha_dilation_px > 16
         {
             return Err("参数范围无效 / Invalid parameter range".into());
+        }
+        if !self.text_watermark.trim().is_empty()
+            && !self.text_watermark_color.trim().is_empty()
+            && libff::parse_hex_rgb(&self.text_watermark_color).is_none()
+        {
+            return Err("文字水印颜色应为 #RRGGBB / Text watermark color must be #RRGGBB".into());
         }
         if !self.subtitle_embed_path.trim().is_empty() && self.format != Format::Mkv {
             return Err(
@@ -1228,8 +1240,10 @@ impl Settings {
             );
         }
         if self.audio_sample_rate != 0
-            && ![8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000]
-                .contains(&self.audio_sample_rate)
+            && ![
+                8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000,
+            ]
+            .contains(&self.audio_sample_rate)
         {
             return Err("音频采样率无效 / Unsupported audio sample rate".into());
         }

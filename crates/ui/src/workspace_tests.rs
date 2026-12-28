@@ -1755,3 +1755,169 @@ fn image_mode_pro_param_diffs_and_single_reset_work(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn hybrid_custom_numeric_inputs_and_param_search_work(cx: &mut TestAppContext) {
+    let (handle, view) = cx.update(|app| {
+        gpui_kit::init(app);
+        gpui_kit::open_window(WindowOptions::default(), app, |w, cx| {
+            cx.new(|cx| TrialWorkspace::new(w, cx))
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, window, app| {
+        view.update(app, |this, cx| {
+            // Custom non-preset values in Media mode
+            this.set_field(SPEED, "1.15".into(), window, cx);
+            this.set_field(AUDIO_FADE_IN, "0.75".into(), window, cx);
+            this.set_field(AUDIO_FADE_OUT, "2.25".into(), window, cx);
+            this.set_field(AUDIO_HIGHPASS, "120".into(), window, cx);
+            this.set_field(AUDIO_DELAY_MS, "-180".into(), window, cx);
+            this.set_field(AUDIO_SILENCE_DB, "-32".into(), window, cx);
+            this.set_field(VIDEO_FADE_IN, "1.2".into(), window, cx);
+            this.set_field(VIDEO_FADE_OUT, "0.8".into(), window, cx);
+            this.set_field(LUT_INTENSITY, "65".into(), window, cx);
+            this.set_field(TEXT_WM_TEXT, "CONFIDENTIAL".into(), window, cx);
+            this.set_field(TEXT_WM_FONT_SIZE, "42".into(), window, cx);
+            this.set_field(WM_MARGIN, "28".into(), window, cx);
+            this.set_field(SUB_FONT_SIZE, "26".into(), window, cx);
+            this.set_field(SUB_MARGIN_V, "32".into(), window, cx);
+            this.apply_editor(cx);
+            assert!(this.editor_error.is_none(), "{:?}", this.editor_error);
+
+            let s = this.current();
+            assert!((s.speed - 1.15).abs() < 1e-6);
+            assert!((s.audio_fade_in - 0.75).abs() < 1e-6);
+            assert!((s.audio_fade_out - 2.25).abs() < 1e-6);
+            assert_eq!(s.audio_highpass_hz, 120);
+            assert_eq!(s.audio_delay_ms, -180);
+            assert!((s.audio_silence_threshold_db - (-32.0)).abs() < 1e-4);
+            assert!((s.video_fade_in - 1.2).abs() < 1e-6);
+            assert!((s.video_fade_out - 0.8).abs() < 1e-6);
+            assert!((s.lut_intensity - 0.65).abs() < 1e-4);
+            assert_eq!(s.text_watermark, "CONFIDENTIAL");
+            assert_eq!(s.text_watermark_font_size, 42);
+            assert_eq!(s.watermark_margin_px, 28);
+            assert_eq!(s.subtitle_font_size, 26);
+            assert_eq!(s.subtitle_margin_v, 32);
+
+            // Param search finds and jumps cleanly
+            let hits = this.param_search_matches("淡入");
+            assert!(!hits.is_empty());
+            let first = hits[0];
+            this.jump_to_param_search_entry(first, window, cx);
+            assert_eq!(this.param_tab, first.tab);
+
+            // Custom Icon sizes & Alpha dilation in Image mode
+            this.change_mode(Mode::Image, window, cx);
+            this.change_format(Format::Ico, window, cx);
+            this.set_field(ICON_RADIUS, "18".into(), window, cx);
+            this.set_field(ICON_PADDING, "9".into(), window, cx);
+            this.set_field(ICON_SIZES, "16, 32, 48, 128, 256".into(), window, cx);
+            this.set_field(ALPHA_DILATE, "1".into(), window, cx);
+            this.apply_editor(cx);
+            assert!(this.editor_error.is_none(), "{:?}", this.editor_error);
+            let img_s = this.current();
+            assert_eq!(img_s.icon.corner_radius_percent, 18);
+            assert_eq!(img_s.icon.padding_percent, 9);
+            assert_eq!(img_s.icon.sizes, vec![16, 32, 48, 128, 256]);
+            assert_eq!(img_s.texture.alpha_dilation_px, 1);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn queue_multi_select_batch_ops_and_pdf_reorder_work(cx: &mut TestAppContext) {
+    let (handle, view) = cx.update(|app| {
+        gpui_kit::init(app);
+        gpui_kit::open_window(WindowOptions::default(), app, |w, cx| {
+            cx.new(|cx| TrialWorkspace::new(w, cx))
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, window, app| {
+        view.update(app, |this, cx| {
+            this.change_mode(Mode::Pdf, window, cx);
+            for name in ["a.pdf", "b.pdf", "c.pdf"] {
+                this.accept_import(ImportEvent::File {
+                    path: name.into(),
+                    root: None,
+                    info: MediaInfo {
+                        is_pdf: true,
+                        pdf_pages: 2,
+                        ..Default::default()
+                    },
+                });
+            }
+            let ids: Vec<u64> = this.rows.iter().map(|r| r.id).collect();
+            assert_eq!(ids.len(), 3);
+
+            // Reorder c.pdf before a.pdf (changes actual execution order for PDF Merge!)
+            this.reorder_row(ids[2], ids[0], cx);
+            let after_drag: Vec<u64> = this.rows.iter().map(|r| r.id).collect();
+            assert_eq!(after_drag, vec![ids[2], ids[0], ids[1]]);
+
+            // Move c.pdf down by 1 -> [a, c, b]
+            this.move_row_by(ids[2], 1, cx);
+            let after_step: Vec<u64> = this.rows.iter().map(|r| r.id).collect();
+            assert_eq!(after_step, vec![ids[0], ids[2], ids[1]]);
+
+            // Shift+Click range selection across first 2 items + batch delete
+            let plain = gpui_kit::Modifiers::default();
+            let shift = gpui_kit::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            this.handle_row_click(after_step[0], plain, window, cx);
+            this.handle_row_click(after_step[1], shift, window, cx);
+            assert_eq!(this.multi_selected_ids_in_mode().len(), 2);
+
+            this.remove_multi_selected(window, cx);
+            assert_eq!(this.rows.len(), 1);
+            assert_eq!(this.rows[0].id, after_step[2]);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ai_groups_and_settings_sync_work_in_workspace(cx: &mut TestAppContext) {
+    let (handle, view) = cx.update(|app| {
+        gpui_kit::init(app);
+        gpui_kit::open_window(WindowOptions::default(), app, |w, cx| {
+            cx.new(|cx| TrialWorkspace::new(w, cx))
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, window, app| {
+        view.update(app, |this, cx| {
+            let sid = this.ai_assistant.store.active_session_id;
+            this.create_ai_group(window, cx);
+            let gid = this.ai_assistant.store.groups[0].id;
+            this.move_ai_session_to_group(sid, Some(gid), cx);
+            assert_eq!(this.ai_assistant.store.active_session().group_id, Some(gid));
+
+            // Deleting group preserves session cleanly in Ungrouped
+            this.delete_ai_group(gid, cx);
+            assert!(this.ai_assistant.store.groups.is_empty());
+            assert_eq!(this.ai_assistant.store.active_session().group_id, None);
+
+            // Syncing AI recommended settings populates Inspector without executing
+            let base = this.current().clone();
+            let rec = crate::ai_history::extract_recommended_settings(
+                "建议 H.265 CRF 21 1080p 60fps",
+                None,
+                this.mode,
+                &base,
+            )
+            .expect("should parse recommendations");
+            this.sync_ai_recommended_settings(99, rec, window, cx);
+            assert_eq!(this.current().codec, core::VideoCodec::H265);
+            assert_eq!(this.current().goal, Goal::Quality(21));
+            assert_eq!(this.current().max_height, 1080);
+            assert_eq!(this.current().fps, 60);
+        });
+    })
+    .unwrap();
+}

@@ -31,7 +31,8 @@ gpui_kit::actions!(
         StartBatch,
         CancelWork,
         NextFocus,
-        PreviousFocus
+        PreviousFocus,
+        FocusParamSearch
     ]
 );
 #[derive(Clone, Debug)]
@@ -90,7 +91,43 @@ const PDF_QUALITY: usize = 24;
 const PDF_MARGIN: usize = 25;
 const PDF_WATERMARK: usize = 26;
 const PDF_MAX_DIM: usize = 27;
-const FIELD_COUNT: usize = 28;
+const SPEED: usize = 28;
+const AUDIO_FADE_IN: usize = 29;
+const AUDIO_FADE_OUT: usize = 30;
+const WM_OPACITY: usize = 31;
+const WM_SCALE: usize = 32;
+const WM_MARGIN: usize = 33;
+const SUB_FONT_SIZE: usize = 34;
+const SUB_MARGIN_V: usize = 35;
+const ICON_RADIUS: usize = 36;
+const ICON_PADDING: usize = 37;
+const ICON_SIZES: usize = 38;
+const ALPHA_DILATE: usize = 39;
+const AUDIO_SAMPLE_RATE: usize = 40;
+const AUDIO_HIGHPASS: usize = 41;
+const LUT_INTENSITY: usize = 42;
+const AUDIO_DELAY_MS: usize = 43;
+const AUDIO_SILENCE_DB: usize = 44;
+const VIDEO_FADE_IN: usize = 45;
+const VIDEO_FADE_OUT: usize = 46;
+const TEXT_WM_TEXT: usize = 47;
+const TEXT_WM_FONT_SIZE: usize = 48;
+const TEXT_WM_COLOR: usize = 49;
+const TEXT_WM_OPACITY: usize = 50;
+const TEXT_WM_MARGIN: usize = 51;
+const EXT_AUDIO_VOL: usize = 52;
+const FIELD_COUNT: usize = 53;
+
+#[derive(Clone, Copy, Debug)]
+struct ParamSearchEntry {
+    label_zh: &'static str,
+    label_en: &'static str,
+    keywords: &'static str,
+    mode: Option<Mode>,
+    tab: ParamTab,
+    section: Option<&'static str>,
+    field: Option<usize>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConsoleTab {
@@ -396,8 +433,17 @@ pub(super) struct AiAssistantState {
     pub(super) inspector_tab: AiInspectorTab,
     pub(super) sidebar_search_open: bool,
     pub(super) sidebar_search_input: Entity<InputState>,
+    pub(super) group_filter: Option<Option<u64>>,
     pub(super) renaming_session_id: Option<u64>,
     pub(super) rename_session_input: Entity<InputState>,
+    pub(super) renaming_group_id: Option<u64>,
+    pub(super) rename_group_input: Entity<InputState>,
+    pub(super) moving_session_id: Option<u64>,
+    pub(super) editing_user_msg_id: Option<u64>,
+    pub(super) synced_msg_id: Option<u64>,
+    pub(super) synced_feedback_task: Option<Task<()>>,
+    pub(super) shimmer_phase: std::cell::Cell<f32>,
+    pub(super) shimmer_last_tick: std::cell::Cell<Option<std::time::Instant>>,
     pub(super) expanded_traces: HashSet<u64>,
     pub(super) live_trace_expanded: bool,
     pub(super) expanded_mcp_event: Option<(u64, usize)>,
@@ -471,10 +517,13 @@ pub struct TrialWorkspace {
     rows: Vec<Row>,
     settings: BTreeMap<u64, Settings>,
     selected: Option<u64>,
+    multi_selected: HashSet<u64>,
+    selection_anchor: Option<u64>,
     target_switched: std::time::Instant,
     queue_scroll: UniformListScrollHandle,
     queue_scroll_offsets: HashMap<Mode, gpui_kit::Point<gpui_kit::Pixels>>,
     queue_search: Entity<InputState>,
+    param_search: Entity<InputState>,
     name_input: Entity<InputState>,
     preset_name_input: Entity<InputState>,
     preset_note_input: Entity<InputState>,
@@ -553,6 +602,8 @@ impl TrialWorkspace {
             KeyBinding::new("cmd-o", ImportFiles, Some("TrialWorkspace")),
             KeyBinding::new("ctrl-enter", StartBatch, Some("TrialWorkspace")),
             KeyBinding::new("cmd-enter", StartBatch, Some("TrialWorkspace")),
+            KeyBinding::new("ctrl-k", FocusParamSearch, Some("TrialWorkspace")),
+            KeyBinding::new("cmd-k", FocusParamSearch, Some("TrialWorkspace")),
             KeyBinding::new("escape", CancelWork, Some("TrialWorkspace")),
             KeyBinding::new("tab", NextFocus, Some("TrialWorkspace")),
             KeyBinding::new("shift-tab", PreviousFocus, Some("TrialWorkspace")),
@@ -582,6 +633,30 @@ impl TrialWorkspace {
         let options = crate::task_options::DesktopOptions::load();
         crate::design_tokens::apply_typography(&options, cx);
         let queue_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件"));
+        let param_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if saved_english {
+                "Find parameter… (Ctrl+K)"
+            } else {
+                "快速定位参数… (Ctrl+K)"
+            })
+        });
+        subscriptions.push(
+            cx.subscribe_in(
+                &param_search,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        let q = this.param_search.read(cx).value().to_string();
+                        if let Some(first) = this.param_search_matches(&q).into_iter().next() {
+                            this.jump_to_param_search_entry(first, window, cx);
+                        }
+                    }
+                    InputEvent::Change | InputEvent::Focus | InputEvent::Blur => {
+                        cx.notify();
+                    }
+                },
+            ),
+        );
         let name_input = cx.new(|cx| InputState::new(window, cx));
         let preset_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入预设名称 / Preset name"));
@@ -603,6 +678,8 @@ impl TrialWorkspace {
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索对话 / Search chats"));
         let ai_rename_session_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("对话标题 / Chat title"));
+        let ai_rename_group_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("分组名称 / Group name"));
         subscriptions.push(cx.subscribe_in(
             &ai_prompt_input,
             window,
@@ -647,6 +724,18 @@ impl TrialWorkspace {
                 InputEvent::PressEnter { .. } => this.commit_rename_ai_session(window, cx),
                 InputEvent::Blur => {
                     this.cancel_rename_ai_session(cx);
+                }
+                InputEvent::Change => cx.notify(),
+                InputEvent::Focus => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &ai_rename_group_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.commit_rename_ai_group(window, cx),
+                InputEvent::Blur => {
+                    this.cancel_rename_ai_group(cx);
                 }
                 InputEvent::Change => cx.notify(),
                 InputEvent::Focus => {}
@@ -812,8 +901,17 @@ impl TrialWorkspace {
                 inspector_tab: AiInspectorTab::Summary,
                 sidebar_search_open: false,
                 sidebar_search_input: ai_sidebar_search_input,
+                group_filter: None,
                 renaming_session_id: None,
                 rename_session_input: ai_rename_session_input,
+                renaming_group_id: None,
+                rename_group_input: ai_rename_group_input,
+                moving_session_id: None,
+                editing_user_msg_id: None,
+                synced_msg_id: None,
+                synced_feedback_task: None,
+                shimmer_phase: std::cell::Cell::new(0.08),
+                shimmer_last_tick: std::cell::Cell::new(None),
                 expanded_traces: HashSet::new(),
                 live_trace_expanded: false,
                 expanded_mcp_event: None,
@@ -873,10 +971,13 @@ impl TrialWorkspace {
                 .collect(),
             settings: BTreeMap::new(),
             selected: None,
+            multi_selected: HashSet::new(),
+            selection_anchor: None,
             target_switched: cx.background_executor().now() - Duration::from_secs(1),
             queue_scroll: UniformListScrollHandle::new(),
             queue_scroll_offsets: HashMap::new(),
             queue_search,
+            param_search,
             name_input,
             preset_name_input,
             preset_note_input,
@@ -1090,6 +1191,9 @@ impl TrialWorkspace {
         let q = self.text("搜索文件", "Search files");
         self.queue_search
             .update(cx, |input, cx| input.set_placeholder(q, window, cx));
+        let ps = self.text("快速定位参数… (Ctrl+K)", "Find parameter… (Ctrl+K)");
+        self.param_search
+            .update(cx, |input, cx| input.set_placeholder(ps, window, cx));
         let pn = self.text("输入预设名称", "Preset name");
         self.preset_name_input
             .update(cx, |input, cx| input.set_placeholder(pn, window, cx));
@@ -1114,6 +1218,12 @@ impl TrialWorkspace {
         self.ai_assistant
             .rename_session_input
             .update(cx, |input, cx| input.set_placeholder(ai_rename, window, cx));
+        let ai_grp_rename = self.text("输入分组名称", "Group name");
+        self.ai_assistant
+            .rename_group_input
+            .update(cx, |input, cx| {
+                input.set_placeholder(ai_grp_rename, window, cx)
+            });
     }
 
     pub fn libff_backend(&self) -> &str {
@@ -1372,6 +1482,90 @@ impl TrialWorkspace {
             (PDF_MARGIN, format!("{:.0}", s.pdf.margin_pt)),
             (PDF_WATERMARK, s.pdf.watermark_text.clone()),
             (PDF_MAX_DIM, s.pdf.max_image_dim.to_string()),
+            (
+                SPEED,
+                format!("{:.2}", s.speed)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_owned(),
+            ),
+            (
+                AUDIO_FADE_IN,
+                format!("{:.2}", s.audio_fade_in)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_owned(),
+            ),
+            (
+                AUDIO_FADE_OUT,
+                format!("{:.2}", s.audio_fade_out)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_owned(),
+            ),
+            (
+                WM_OPACITY,
+                format!("{}", (s.watermark_opacity * 100.0).round() as u32),
+            ),
+            (WM_SCALE, s.watermark_scale_percent.to_string()),
+            (WM_MARGIN, s.watermark_margin_px.to_string()),
+            (SUB_FONT_SIZE, s.subtitle_font_size.to_string()),
+            (SUB_MARGIN_V, s.subtitle_margin_v.to_string()),
+            (ICON_RADIUS, s.icon.corner_radius_percent.to_string()),
+            (ICON_PADDING, s.icon.padding_percent.to_string()),
+            (
+                ICON_SIZES,
+                s.icon
+                    .sizes
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            (ALPHA_DILATE, s.texture.alpha_dilation_px.to_string()),
+            (AUDIO_SAMPLE_RATE, s.audio_sample_rate.to_string()),
+            (AUDIO_HIGHPASS, s.audio_highpass_hz.to_string()),
+            (
+                LUT_INTENSITY,
+                format!("{}", (s.lut_intensity * 100.0).round() as u32),
+            ),
+            (AUDIO_DELAY_MS, s.audio_delay_ms.to_string()),
+            (
+                AUDIO_SILENCE_DB,
+                format!("{:.1}", s.audio_silence_threshold_db)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_owned(),
+            ),
+            (
+                VIDEO_FADE_IN,
+                format!("{:.2}", s.video_fade_in)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_owned(),
+            ),
+            (
+                VIDEO_FADE_OUT,
+                format!("{:.2}", s.video_fade_out)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_owned(),
+            ),
+            (TEXT_WM_TEXT, s.text_watermark.clone()),
+            (TEXT_WM_FONT_SIZE, s.text_watermark_font_size.to_string()),
+            (TEXT_WM_COLOR, s.text_watermark_color.clone()),
+            (
+                TEXT_WM_OPACITY,
+                format!("{}", (s.text_watermark_opacity * 100.0).round() as u32),
+            ),
+            (TEXT_WM_MARGIN, s.text_watermark_margin_px.to_string()),
+            (
+                EXT_AUDIO_VOL,
+                format!("{:.1}", s.external_audio_volume_db)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_owned(),
+            ),
         ] {
             self.set_field(index, value, window, cx);
         }
@@ -1434,6 +1628,31 @@ impl TrialWorkspace {
             PDF_MARGIN => self.text("PDF 页边距", "PDF margin"),
             PDF_WATERMARK => self.text("PDF 水印文字", "PDF watermark text"),
             PDF_MAX_DIM => self.text("PDF 图片最大边长", "PDF max image dimension"),
+            SPEED => self.text("播放倍速", "Playback speed"),
+            AUDIO_FADE_IN => self.text("音频淡入", "Audio fade-in"),
+            AUDIO_FADE_OUT => self.text("音频淡出", "Audio fade-out"),
+            WM_OPACITY => self.text("图片水印不透明度", "Watermark opacity"),
+            WM_SCALE => self.text("图片水印宽度比例", "Watermark scale"),
+            WM_MARGIN => self.text("图片水印边距", "Watermark margin"),
+            SUB_FONT_SIZE => self.text("字幕烧录字号", "Subtitle font size"),
+            SUB_MARGIN_V => self.text("字幕底部边距", "Subtitle bottom margin"),
+            ICON_RADIUS => self.text("图标圆角百分比", "Icon corner radius"),
+            ICON_PADDING => self.text("图标内边距留白", "Icon padding"),
+            ICON_SIZES => self.text("自定义图标尺寸", "Custom icon sizes"),
+            ALPHA_DILATE => self.text("Alpha 边缘扩色", "Alpha edge dilation"),
+            AUDIO_SAMPLE_RATE => self.text("音频采样率", "Audio sample rate"),
+            AUDIO_HIGHPASS => self.text("高通滤波频率", "Highpass frequency"),
+            LUT_INTENSITY => self.text("3D LUT 强度", "3D LUT intensity"),
+            AUDIO_DELAY_MS => self.text("音频偏移校正", "Audio sync delay"),
+            AUDIO_SILENCE_DB => self.text("静音裁剪阈值", "Silence threshold"),
+            VIDEO_FADE_IN => self.text("画面淡入", "Video fade-in"),
+            VIDEO_FADE_OUT => self.text("画面淡出", "Video fade-out"),
+            TEXT_WM_TEXT => self.text("纯文字水印内容", "Text watermark"),
+            TEXT_WM_FONT_SIZE => self.text("文字水印字号", "Text watermark size"),
+            TEXT_WM_COLOR => self.text("文字水印颜色", "Text watermark color"),
+            TEXT_WM_OPACITY => self.text("文字水印透明度", "Text watermark opacity"),
+            TEXT_WM_MARGIN => self.text("文字水印边距", "Text watermark margin"),
+            EXT_AUDIO_VOL => self.text("外挂音轨音量", "External audio gain"),
             _ => self.text("处理参数", "Parameter"),
         }
     }
@@ -1489,31 +1708,48 @@ impl TrialWorkspace {
                     self.expanded_sections.insert("sec-image-picture");
                 }
             }
-            BRIGHTNESS | CONTRAST | SATURATION => {
+            BRIGHTNESS | CONTRAST | SATURATION | WM_OPACITY | WM_SCALE | WM_MARGIN
+            | VIDEO_FADE_IN | VIDEO_FADE_OUT | TEXT_WM_TEXT | TEXT_WM_FONT_SIZE | TEXT_WM_COLOR
+            | TEXT_WM_OPACITY | TEXT_WM_MARGIN => {
                 if self.mode == Mode::Media {
                     self.param_tab = ParamTab::Filters;
                 } else if self.mode == Mode::Image {
                     self.expanded_sections.insert("sec-image-filters");
                 }
             }
+            LUT_INTENSITY => {
+                if self.mode == Mode::Media {
+                    self.param_tab = ParamTab::General;
+                    self.expanded_sections.insert("sec-media-pro");
+                }
+            }
+            ICON_RADIUS | ICON_PADDING => {
+                self.expanded_sections.insert("sec-icon-style");
+            }
+            ALPHA_DILATE => {
+                self.expanded_sections.insert("sec-image-pro");
+            }
             FPS | ENCODER_PROFILE | EXTRA_OPTIONS => {
                 if self.mode == Mode::Media {
                     self.param_tab = ParamTab::Video;
                 }
             }
-            AUDIO => {
+            AUDIO | AUDIO_SAMPLE_RATE | SUB_FONT_SIZE | SUB_MARGIN_V | EXT_AUDIO_VOL => {
                 if self.mode == Mode::Media && !self.current().format.audio_only() {
                     self.param_tab = ParamTab::Audio;
+                } else if self.mode == Mode::Audio {
+                    self.expanded_sections.insert("sec-audio-advanced");
                 }
             }
-            AUDIO_GAIN => {
+            AUDIO_GAIN | AUDIO_FADE_IN | AUDIO_FADE_OUT | AUDIO_HIGHPASS | AUDIO_DELAY_MS
+            | AUDIO_SILENCE_DB => {
                 if self.mode == Mode::Media && !self.current().format.audio_only() {
                     self.param_tab = ParamTab::Audio;
                 } else {
                     self.expanded_sections.insert("sec-audio-enhance");
                 }
             }
-            TRIM_START | TRIM_END => {
+            TRIM_START | TRIM_END | SPEED => {
                 if self.mode == Mode::Media {
                     self.param_tab = ParamTab::General;
                     self.expanded_sections.insert("sec-media-trim");
@@ -1521,7 +1757,7 @@ impl TrialWorkspace {
                     self.expanded_sections.insert("sec-audio-trim");
                 }
             }
-            IMAGE_TARGET => {}
+            IMAGE_TARGET | ICON_SIZES => {}
             PDF_PAGES | PDF_PAGES_PER_FILE | PDF_DPI | PDF_QUALITY | PDF_MARGIN | PDF_WATERMARK
             | PDF_MAX_DIM => {
                 self.expanded_sections.insert("sec-pdf-advanced");
@@ -1587,8 +1823,8 @@ impl TrialWorkspace {
                 Some("sec-media-codec")
             }
             "vfr_to_cfr" | "alpha_split" | "hdr_tonemap" | "builtin_look" | "lut_path"
-            | "encoder_preset" | "encoder_tune" | "ten_bit" | "encoder_profile"
-            | "extra_options"
+            | "lut_intensity" | "encoder_preset" | "encoder_tune" | "ten_bit"
+            | "encoder_profile" | "extra_options"
                 if self.mode == Mode::Media =>
             {
                 Some("sec-media-pro")
@@ -1632,6 +1868,262 @@ impl TrialWorkspace {
             "pdf_max_dim" | "pdf_page_layout" if self.mode == Mode::Pdf => Some("sec-pdf-advanced"),
             _ => None,
         }
+    }
+
+    pub(super) fn focus_param_search(
+        &mut self,
+        _: &FocusParamSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sheet.is_some() {
+            return;
+        }
+        self.param_search.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn param_search_matches(&self, raw_query: &str) -> Vec<ParamSearchEntry> {
+        let q = raw_query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        const ENTRIES: &[ParamSearchEntry] = &[
+            ParamSearchEntry {
+                label_zh: "播放倍速 (0.25–4.0×)",
+                label_en: "Playback speed (0.25–4.0×)",
+                keywords: "倍速 变速 speed fast slow 2x 0.5x",
+                mode: None,
+                tab: ParamTab::General,
+                section: Some("sec-media-trim"),
+                field: Some(SPEED),
+            },
+            ParamSearchEntry {
+                label_zh: "片段裁剪 (起点 / 终点)",
+                label_en: "Trim start / end",
+                keywords: "裁剪 剪辑 起点 终点 trim cut start end",
+                mode: None,
+                tab: ParamTab::General,
+                section: Some("sec-media-trim"),
+                field: Some(TRIM_START),
+            },
+            ParamSearchEntry {
+                label_zh: "流复制 (转封装) / 编码器 / GPU",
+                label_en: "Stream copy / Codec / GPU accel",
+                keywords: "流复制 转封装 编码器 硬件加速 stream copy remux codec h264 h265 hevc av1 vp9 nvenc amf gpu",
+                mode: Some(Mode::Media),
+                tab: ParamTab::General,
+                section: Some("sec-media-codec"),
+                field: None,
+            },
+            ParamSearchEntry {
+                label_zh: "3D LUT (.cube) 与强度",
+                label_en: "3D LUT (.cube) & intensity",
+                keywords: "lut cube 调色 强度 风格 透明 hdr tonemap cfr vfr alpha split",
+                mode: Some(Mode::Media),
+                tab: ParamTab::General,
+                section: Some("sec-media-pro"),
+                field: Some(LUT_INTENSITY),
+            },
+            ParamSearchEntry {
+                label_zh: "自动去黑边 / 手动裁切画面",
+                label_en: "Auto-crop black bars / Crop margins",
+                keywords: "去黑边 自动裁切 裁剪 画面 crop auto black bars aspect 画幅 旋转 缩放 分辨率",
+                mode: None,
+                tab: ParamTab::Picture,
+                section: Some("sec-image-picture"),
+                field: Some(CROP_TOP),
+            },
+            ParamSearchEntry {
+                label_zh: "画面淡入 / 淡出",
+                label_en: "Video fade in / fade out",
+                keywords: "画面淡入 淡出 渐变 黑场 video fade in out",
+                mode: Some(Mode::Media),
+                tab: ParamTab::Filters,
+                section: None,
+                field: Some(VIDEO_FADE_IN),
+            },
+            ParamSearchEntry {
+                label_zh: "图片水印 / 不透明度 / 边距",
+                label_en: "Image watermark / opacity / margin",
+                keywords: "图片水印 logo 水印 透明度 比例 边距 watermark opacity scale margin",
+                mode: Some(Mode::Media),
+                tab: ParamTab::Filters,
+                section: None,
+                field: Some(WM_OPACITY),
+            },
+            ParamSearchEntry {
+                label_zh: "纯文字水印 (位置 / 字号 / 颜色)",
+                label_en: "Text watermark (pos / size / color)",
+                keywords: "文字水印 纯文字 水印 字号 颜色 text watermark font color",
+                mode: Some(Mode::Media),
+                tab: ParamTab::Filters,
+                section: None,
+                field: Some(TEXT_WM_TEXT),
+            },
+            ParamSearchEntry {
+                label_zh: "降噪 / 锐化 / 去隔行 / 去色带 / 调色",
+                label_en: "Denoise / Sharpen / Deinterlace / Deband / Color EQ",
+                keywords: "降噪 锐化 去隔行 去色带 亮度 对比度 饱和度 黑白 denoise sharpen deinterlace deband eq grayscale",
+                mode: None,
+                tab: ParamTab::Filters,
+                section: Some("sec-image-filters"),
+                field: Some(BRIGHTNESS),
+            },
+            ParamSearchEntry {
+                label_zh: "10-bit 色深 / 编码预设 / Tune / 高级参数",
+                label_en: "10-bit / Encoder preset / Tune / Extra args",
+                keywords: "10-bit 10bit 色深 编码速度 preset tune profile extra x264 x265",
+                mode: Some(Mode::Media),
+                tab: ParamTab::Video,
+                section: None,
+                field: Some(ENCODER_PROFILE),
+            },
+            ParamSearchEntry {
+                label_zh: "音频淡入 / 淡出",
+                label_en: "Audio fade in / fade out",
+                keywords: "音频淡入 淡出 淡入淡出 audio fade in out",
+                mode: None,
+                tab: ParamTab::Audio,
+                section: Some("sec-audio-enhance"),
+                field: Some(AUDIO_FADE_IN),
+            },
+            ParamSearchEntry {
+                label_zh: "音频偏移校正 (声画同步 ms)",
+                label_en: "Audio sync delay (ms)",
+                keywords: "偏移 延迟 声画同步 delay offset sync ms av",
+                mode: None,
+                tab: ParamTab::Audio,
+                section: Some("sec-audio-enhance"),
+                field: Some(AUDIO_DELAY_MS),
+            },
+            ParamSearchEntry {
+                label_zh: "静音裁剪与阈值 (dB)",
+                label_en: "Trim silence & threshold (dB)",
+                keywords: "静音 阈值 裁剪 silence trim threshold db",
+                mode: None,
+                tab: ParamTab::Audio,
+                section: Some("sec-audio-enhance"),
+                field: Some(AUDIO_SILENCE_DB),
+            },
+            ParamSearchEntry {
+                label_zh: "高通滤波 (低切 Hz) / 响度归一 / 压缩",
+                label_en: "Highpass filter (Hz) / Loudnorm / Compressor",
+                keywords: "高通 低切 风噪 闷声 响度 归一 压缩 消除人声 highpass hpf hz loudnorm normalize compress vocal",
+                mode: None,
+                tab: ParamTab::Audio,
+                section: Some("sec-audio-enhance"),
+                field: Some(AUDIO_HIGHPASS),
+            },
+            ParamSearchEntry {
+                label_zh: "采样率 (Hz) / 声道混音 / 音频码率",
+                label_en: "Sample rate (Hz) / Mixdown / Audio bitrate",
+                keywords: "采样率 声道 立体声 单声道 码率 sample rate hz 44100 48000 96000 mixdown stereo mono",
+                mode: None,
+                tab: ParamTab::Audio,
+                section: Some("sec-audio-advanced"),
+                field: Some(AUDIO_SAMPLE_RATE),
+            },
+            ParamSearchEntry {
+                label_zh: "外挂音轨 (替换 / 混音 / 音量)",
+                label_en: "External audio track (replace / mix)",
+                keywords: "外挂音轨 配乐 背景音乐 替换 混音 bgm external audio replace mix loop",
+                mode: Some(Mode::Media),
+                tab: ParamTab::Audio,
+                section: None,
+                field: Some(EXT_AUDIO_VOL),
+            },
+            ParamSearchEntry {
+                label_zh: "外挂硬字幕 / 软封装字幕 / 字号与边距",
+                label_en: "Subtitles burn-in / soft embed / font & margin",
+                keywords: "字幕 硬字幕 软字幕 烧录 封装 字号 边距 subtitle srt ass burn embed font margin mkv",
+                mode: Some(Mode::Media),
+                tab: ParamTab::Audio,
+                section: None,
+                field: Some(SUB_FONT_SIZE),
+            },
+            ParamSearchEntry {
+                label_zh: "图标尺寸 / 圆角 / 内边距 (ICO / ICNS)",
+                label_en: "Icon sizes / corner radius / padding",
+                keywords: "图标 圆角 留白 内边距 尺寸 ico icns icon radius padding sizes squircle",
+                mode: Some(Mode::Image),
+                tab: ParamTab::General,
+                section: Some("sec-icon-style"),
+                field: Some(ICON_RADIUS),
+            },
+            ParamSearchEntry {
+                label_zh: "Alpha 边缘扩色 / POT / 法线 / GPU 纹理",
+                label_en: "Alpha dilation / POT / Normal / GPU texture",
+                keywords: "扩色 贴图 纹理 法线 预乘 alpha dilate dilation bleed pot normal dds ktx2 bc1 bc3 mipmap",
+                mode: Some(Mode::Image),
+                tab: ParamTab::General,
+                section: Some("sec-image-pro"),
+                field: Some(ALPHA_DILATE),
+            },
+        ];
+
+        ENTRIES
+            .iter()
+            .copied()
+            .filter(|entry| {
+                if let Some(req_mode) = entry.mode
+                    && req_mode != self.mode
+                {
+                    return false;
+                }
+                if self.mode == Mode::Image && matches!(entry.tab, ParamTab::Audio) {
+                    return false;
+                }
+                if self.mode == Mode::Audio
+                    && matches!(
+                        entry.tab,
+                        ParamTab::Picture | ParamTab::Filters | ParamTab::Video
+                    )
+                {
+                    return false;
+                }
+                entry.label_zh.to_lowercase().contains(&q)
+                    || entry.label_en.to_lowercase().contains(&q)
+                    || entry.keywords.contains(&q)
+            })
+            .take(8)
+            .collect()
+    }
+
+    fn jump_to_param_search_entry(
+        &mut self,
+        entry: ParamSearchEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode == Mode::Media
+            && !self.current().format.audio_only()
+            && self.current().format != Format::Gif
+        {
+            self.param_tab = entry.tab;
+        }
+        if let Some(sec) = entry.section {
+            let resolved = if sec == "sec-media-trim" && self.mode == Mode::Audio {
+                "sec-audio-trim"
+            } else {
+                sec
+            };
+            self.expanded_sections.insert(resolved);
+        }
+        self.param_search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if let Some(idx) = entry.field
+            && let Some(field) = self.fields.get(idx)
+        {
+            field.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+        cx.notify();
     }
 
     fn apply_editor(&mut self, cx: &mut Context<Self>) {
@@ -1908,8 +2400,206 @@ impl TrialWorkspace {
                 }
                 s.encoder_profile = self.value(ENCODER_PROFILE, cx).trim().to_owned();
                 s.extra_options = self.value(EXTRA_OPTIONS, cx).trim().to_owned();
+
+                match parse_u32(WM_OPACITY, "水印不透明度", "Watermark opacity") {
+                    Ok(v) if (5..=100).contains(&v) => s.watermark_opacity = v as f32 / 100.0,
+                    Ok(_) => record_err(
+                        Some(WM_OPACITY),
+                        tr("水印不透明度 5–100%", "Watermark opacity must be 5–100%"),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
+                match parse_u32(WM_SCALE, "水印宽度比例", "Watermark scale") {
+                    Ok(v) if (5..=80).contains(&v) => s.watermark_scale_percent = v,
+                    Ok(_) => record_err(
+                        Some(WM_SCALE),
+                        tr("水印比例范围 5–80%", "Watermark scale must be 5–80%"),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
+                match parse_u32(WM_MARGIN, "水印边距", "Watermark margin") {
+                    Ok(v) if v <= 512 => s.watermark_margin_px = v,
+                    Ok(_) => record_err(
+                        Some(WM_MARGIN),
+                        tr("水印边距上限 512 px", "Watermark margin max is 512 px"),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
+                match parse_u32(SUB_FONT_SIZE, "字幕字号", "Subtitle font size") {
+                    Ok(v) if v == 0 || (10..=120).contains(&v) => s.subtitle_font_size = v,
+                    Ok(_) => record_err(
+                        Some(SUB_FONT_SIZE),
+                        tr(
+                            "字幕字号应为 0 或 10–120 px",
+                            "Subtitle font size must be 0 or 10–120 px",
+                        ),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
+                match parse_u32(SUB_MARGIN_V, "字幕底边距", "Subtitle bottom margin") {
+                    Ok(v) if v <= 512 => s.subtitle_margin_v = v,
+                    Ok(_) => record_err(
+                        Some(SUB_MARGIN_V),
+                        tr("字幕底边距上限 512 px", "Subtitle margin max is 512 px"),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
+                match parse_u32(LUT_INTENSITY, "LUT 强度", "LUT intensity") {
+                    Ok(v) if v <= 100 => s.lut_intensity = v as f32 / 100.0,
+                    Ok(_) => record_err(
+                        Some(LUT_INTENSITY),
+                        tr("LUT 强度范围 0–100%", "LUT intensity must be 0–100%"),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
+                match self.value(VIDEO_FADE_IN, cx).trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && (0.0..=600.0).contains(&v) => s.video_fade_in = v,
+                    _ => record_err(
+                        Some(VIDEO_FADE_IN),
+                        tr("画面淡入范围 0–600 秒", "Video fade-in must be 0–600 s"),
+                    ),
+                }
+                match self.value(VIDEO_FADE_OUT, cx).trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && (0.0..=600.0).contains(&v) => s.video_fade_out = v,
+                    _ => record_err(
+                        Some(VIDEO_FADE_OUT),
+                        tr("画面淡出范围 0–600 秒", "Video fade-out must be 0–600 s"),
+                    ),
+                }
+                s.text_watermark = self.value(TEXT_WM_TEXT, cx).trim().to_owned();
+                match parse_u32(TEXT_WM_FONT_SIZE, "文字水印字号", "Text watermark size") {
+                    Ok(v) if (10..=240).contains(&v) => s.text_watermark_font_size = v,
+                    Ok(_) => record_err(
+                        Some(TEXT_WM_FONT_SIZE),
+                        tr(
+                            "文字水印字号 10–240 px",
+                            "Text watermark font size must be 10–240 px",
+                        ),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
+                let twm_col = self.value(TEXT_WM_COLOR, cx).trim().to_owned();
+                if twm_col.is_empty() || core::libff::parse_hex_rgb(&twm_col).is_some() {
+                    s.text_watermark_color = if twm_col.is_empty() {
+                        "#FFFFFF".to_owned()
+                    } else {
+                        twm_col
+                    };
+                } else {
+                    record_err(
+                        Some(TEXT_WM_COLOR),
+                        tr("颜色格式应为 #RRGGBB", "Color must be #RRGGBB"),
+                    );
+                }
+                match parse_u32(TEXT_WM_OPACITY, "文字水印透明度", "Text watermark opacity")
+                {
+                    Ok(v) if (5..=100).contains(&v) => s.text_watermark_opacity = v as f32 / 100.0,
+                    Ok(_) => record_err(
+                        Some(TEXT_WM_OPACITY),
+                        tr("文字透明度 5–100%", "Text opacity must be 5–100%"),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
+                match parse_u32(TEXT_WM_MARGIN, "文字水印边距", "Text watermark margin") {
+                    Ok(v) if v <= 512 => s.text_watermark_margin_px = v,
+                    Ok(_) => record_err(
+                        Some(TEXT_WM_MARGIN),
+                        tr("文字水印边距上限 512 px", "Text margin max is 512 px"),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
+                match parse_f32(EXT_AUDIO_VOL, "外挂音轨音量", "External audio volume") {
+                    Ok(v) if v.is_finite() && (-40.0..=20.0).contains(&v) => {
+                        s.external_audio_volume_db = v
+                    }
+                    Ok(_) => record_err(
+                        Some(EXT_AUDIO_VOL),
+                        tr(
+                            "外挂音轨音量 -40–+20 dB",
+                            "External audio volume must be -40..+20 dB",
+                        ),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
             }
             if s.format.mode() == Mode::Media {
+                if !s.stream_copy {
+                    match self.value(SPEED, cx).trim().parse::<f64>() {
+                        Ok(v) if v.is_finite() && (0.25..=4.0).contains(&v) => s.speed = v,
+                        _ => record_err(
+                            Some(SPEED),
+                            tr("播放倍速范围 0.25–4.0×", "Speed must be 0.25–4.0×"),
+                        ),
+                    }
+                }
+                match self.value(AUDIO_FADE_IN, cx).trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && (0.0..=600.0).contains(&v) => s.audio_fade_in = v,
+                    _ => record_err(
+                        Some(AUDIO_FADE_IN),
+                        tr("音频淡入范围 0–600 秒", "Audio fade-in must be 0–600 s"),
+                    ),
+                }
+                match self.value(AUDIO_FADE_OUT, cx).trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && (0.0..=600.0).contains(&v) => s.audio_fade_out = v,
+                    _ => record_err(
+                        Some(AUDIO_FADE_OUT),
+                        tr("音频淡出范围 0–600 秒", "Audio fade-out must be 0–600 s"),
+                    ),
+                }
+                match parse_u32(AUDIO_SAMPLE_RATE, "音频采样率", "Sample rate") {
+                    Ok(v)
+                        if v == 0
+                            || [
+                                8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200,
+                                96000, 176400, 192000,
+                            ]
+                            .contains(&v) =>
+                    {
+                        s.audio_sample_rate = v
+                    }
+                    Ok(_) => record_err(
+                        Some(AUDIO_SAMPLE_RATE),
+                        tr(
+                            "采样率需为 0 或标准值 (8000–192000 Hz)",
+                            "Use 0 or standard sample rate (8000–192000 Hz)",
+                        ),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
+                match parse_u32(AUDIO_HIGHPASS, "高通滤波频率", "Highpass Hz") {
+                    Ok(v) if v == 0 || (20..=2000).contains(&v) => s.audio_highpass_hz = v,
+                    Ok(_) => record_err(
+                        Some(AUDIO_HIGHPASS),
+                        tr(
+                            "高通频率应为 0 或 20–2000 Hz",
+                            "Highpass must be 0 or 20–2000 Hz",
+                        ),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
+                match self.value(AUDIO_DELAY_MS, cx).trim().parse::<i32>() {
+                    Ok(v) if (-10_000..=10_000).contains(&v) => s.audio_delay_ms = v,
+                    _ => record_err(
+                        Some(AUDIO_DELAY_MS),
+                        tr(
+                            "音频偏移范围 -10000–+10000 ms",
+                            "Audio delay must be -10000..+10000 ms",
+                        ),
+                    ),
+                }
+                match parse_f32(AUDIO_SILENCE_DB, "静音阈值", "Silence threshold") {
+                    Ok(v) if v.is_finite() && (-80.0..=-5.0).contains(&v) => {
+                        s.audio_silence_threshold_db = v
+                    }
+                    Ok(_) => record_err(
+                        Some(AUDIO_SILENCE_DB),
+                        tr(
+                            "静音阈值范围 -80–-5 dB",
+                            "Silence threshold must be -80..-5 dB",
+                        ),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
                 match parse_u32(AUDIO, "音频码率", "Audio bitrate") {
                     Ok(v) if (16..=512).contains(&v) => {
                         let effective_mp3 = s.format == Format::Mp3
@@ -2010,6 +2700,75 @@ impl TrialWorkspace {
                             "Image size limit must be >= 0 KiB",
                         ),
                     ),
+                }
+                match parse_u32(ALPHA_DILATE, "Alpha 扩色", "Alpha dilation") {
+                    Ok(v) if v <= 16 => s.texture.alpha_dilation_px = v as u8,
+                    Ok(_) => record_err(
+                        Some(ALPHA_DILATE),
+                        tr("Alpha 扩色范围 0–16 px", "Alpha dilation must be 0–16 px"),
+                    ),
+                    Err((i, m)) => record_err(Some(i), m),
+                }
+                if s.format.is_icon_pack() {
+                    match parse_u32(ICON_RADIUS, "图标圆角", "Icon radius") {
+                        Ok(v) if v <= 50 => s.icon.corner_radius_percent = v as u8,
+                        Ok(_) => record_err(
+                            Some(ICON_RADIUS),
+                            tr("图标圆角范围 0–50%", "Icon corner radius must be 0–50%"),
+                        ),
+                        Err((i, m)) => record_err(Some(i), m),
+                    }
+                    match parse_u32(ICON_PADDING, "图标留白", "Icon padding") {
+                        Ok(v) if v <= 30 => s.icon.padding_percent = v as u8,
+                        Ok(_) => record_err(
+                            Some(ICON_PADDING),
+                            tr("图标留白范围 0–30%", "Icon padding must be 0–30%"),
+                        ),
+                        Err((i, m)) => record_err(Some(i), m),
+                    }
+                    let raw_sizes = self.value(ICON_SIZES, cx);
+                    let trimmed = raw_sizes.trim();
+                    if trimmed.is_empty() {
+                        s.icon.sizes.clear();
+                    } else {
+                        let max_sz = if s.format == Format::Icns { 1024 } else { 256 };
+                        let mut parsed = Vec::new();
+                        let mut sizes_ok = true;
+                        for part in trimmed.split([',', '，', ' ', ';']) {
+                            let p = part.trim();
+                            if p.is_empty() {
+                                continue;
+                            }
+                            match p.parse::<u32>() {
+                                Ok(v) if (16..=max_sz).contains(&v) => {
+                                    if !parsed.contains(&v) {
+                                        parsed.push(v);
+                                    }
+                                }
+                                _ => {
+                                    sizes_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if sizes_ok && !parsed.is_empty() {
+                            parsed.sort_unstable();
+                            s.icon.sizes = parsed;
+                        } else {
+                            record_err(
+                                Some(ICON_SIZES),
+                                if english {
+                                    format!(
+                                        "Icon sizes: comma-separated 16–{max_sz} px (e.g. 16,32,48,256)"
+                                    )
+                                } else {
+                                    format!(
+                                        "图标尺寸需为逗号分隔的 16–{max_sz} 像素值（如 16,32,48,256）"
+                                    )
+                                },
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2226,6 +2985,8 @@ impl TrialWorkspace {
         };
         self.mode_started = cx.background_executor().now();
         self.mode = mode;
+        self.multi_selected.clear();
+        self.selection_anchor = None;
         let restored = self
             .queue_scroll_offsets
             .get(&mode)
@@ -2245,20 +3006,41 @@ impl TrialWorkspace {
         if self.busy() {
             return;
         }
+        // Temporarily stash `subtitle_embed_path` if switching to/from MKV so switching formats
+        // to resolve an MKV-only soft-subtitle error is never blocked by pre-switch validation.
+        let stashed_embed = if !self.current().subtitle_embed_path.trim().is_empty() {
+            Some(std::mem::take(&mut self.current_mut().subtitle_embed_path))
+        } else {
+            None
+        };
         self.apply_editor(cx);
         if self.editor_error.is_some() {
+            if let Some(embed) = stashed_embed {
+                self.current_mut().subtitle_embed_path = embed;
+            }
             return;
         }
         let s = self.current_mut();
         s.format = format;
+        if format == Format::Mkv
+            && let Some(embed) = stashed_embed
+        {
+            s.subtitle_embed_path = embed;
+        }
         if format.audio_only() || format == Format::Gif {
             s.stream_copy = false;
+            s.external_audio_path.clear();
+        }
+        if format != Format::Mkv {
+            s.subtitle_embed_path.clear();
         }
         if format.audio_only() {
             s.max_height = 0;
             s.max_width = 0;
             s.fps = 0;
             s.crop = core::Crop::default();
+            s.auto_crop = false;
+            s.aspect_ratio = core::AspectRatio::Original;
             s.rotation = core::Rotation::None;
             s.flip_h = false;
             s.flip_v = false;
@@ -2270,6 +3052,18 @@ impl TrialWorkspace {
             s.brightness = 0.;
             s.contrast = 1.;
             s.saturation = 1.;
+            s.blur_region = None;
+            s.video_fade_in = 0.;
+            s.video_fade_out = 0.;
+            s.watermark_path.clear();
+            s.text_watermark.clear();
+            s.subtitle_burn_in.clear();
+            s.subtitles = core::Subtitles::None;
+            s.alpha_split = core::libff::AlphaSplitMode::None;
+            s.vfr_to_cfr = false;
+            s.hdr_tonemap = core::libff::HdrToneMap::Off;
+            s.builtin_look = core::libff::BuiltinLook::None;
+            s.lut_path.clear();
             s.audio = Audio::Transcode;
             s.goal = Goal::AudioBitrate;
         } else if s.goal == Goal::AudioBitrate || format == Format::Gif {
@@ -2536,6 +3330,185 @@ impl TrialWorkspace {
             row.included = !row.included;
             cx.notify();
         }
+    }
+
+    fn handle_row_click(
+        &mut self,
+        id: u64,
+        modifiers: gpui_kit::Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing_name == Some(id) {
+            return;
+        }
+        if modifiers.control || modifiers.platform {
+            if self.multi_selected.is_empty()
+                && let Some(prev) = self.selected
+            {
+                self.multi_selected.insert(prev);
+            }
+            if !self.multi_selected.remove(&id) {
+                self.multi_selected.insert(id);
+            }
+            self.selection_anchor = Some(id);
+            self.select(id, window, cx);
+        } else if modifiers.shift {
+            let visible_ids: Vec<u64> = self
+                .filtered_queue()
+                .1
+                .into_iter()
+                .map(|i| self.rows[i].id)
+                .collect();
+            let anchor = self.selection_anchor.or(self.selected).unwrap_or(id);
+            if let (Some(a), Some(b)) = (
+                visible_ids.iter().position(|&x| x == anchor),
+                visible_ids.iter().position(|&x| x == id),
+            ) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                self.multi_selected.clear();
+                for &rid in &visible_ids[lo..=hi] {
+                    self.multi_selected.insert(rid);
+                }
+            } else {
+                self.multi_selected.insert(id);
+            }
+            self.select(id, window, cx);
+        } else {
+            self.multi_selected.clear();
+            self.multi_selected.insert(id);
+            self.selection_anchor = Some(id);
+            self.select(id, window, cx);
+        }
+    }
+
+    fn clear_multi_selection(&mut self, cx: &mut Context<Self>) {
+        self.multi_selected.clear();
+        if let Some(sel) = self.selected {
+            self.multi_selected.insert(sel);
+        }
+        cx.notify();
+    }
+
+    fn multi_selected_ids_in_mode(&self) -> Vec<u64> {
+        self.rows
+            .iter()
+            .filter(|r| r.mode == self.mode && self.multi_selected.contains(&r.id))
+            .map(|r| r.id)
+            .collect()
+    }
+
+    fn apply_settings_to_multi_selected(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.apply_editor(cx);
+        if self.editor_error.is_some() {
+            return;
+        }
+        let settings = self.current().clone();
+        let mut count = 0usize;
+        for row in &self.rows {
+            if row.mode == self.mode && self.multi_selected.contains(&row.id) {
+                self.settings.insert(row.scope, settings.clone());
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.notice = UiMessage::translated(
+                format!("已将当前参数复制到 {count} 个选中文件"),
+                format!("Copied settings to {count} selected file(s)"),
+            );
+            cx.notify();
+        }
+    }
+
+    fn remove_multi_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        let targets: HashSet<u64> = self.multi_selected_ids_in_mode().into_iter().collect();
+        if targets.is_empty() {
+            return;
+        }
+        let mut removed = 0usize;
+        self.rows.retain(|r| {
+            let drop_row = targets.contains(&r.id) && !self.row_runs.contains_key(&r.id);
+            if drop_row {
+                cleanup_thumbnail(r);
+                removed += 1;
+            }
+            !drop_row
+        });
+        self.multi_selected.clear();
+        self.selection_anchor = None;
+        if self
+            .selected
+            .is_some_and(|id| !self.rows.iter().any(|r| r.id == id))
+        {
+            let next_sel = self.rows.iter().find(|r| r.mode == self.mode).map(|r| r.id);
+            self.set_selected(next_sel, cx);
+        }
+        self.prune();
+        self.load_editor(window, cx);
+        if removed > 0 {
+            self.notice = UiMessage::translated(
+                format!("已移除 {removed} 个选中文件"),
+                format!("Removed {removed} selected file(s)"),
+            );
+        }
+        cx.notify();
+    }
+
+    fn reorder_row(&mut self, dragged_id: u64, target_id: u64, cx: &mut Context<Self>) {
+        if self.busy() || dragged_id == target_id {
+            return;
+        }
+        let Some(from_idx) = self
+            .rows
+            .iter()
+            .position(|r| r.id == dragged_id && r.mode == self.mode)
+        else {
+            return;
+        };
+        let Some(to_idx) = self
+            .rows
+            .iter()
+            .position(|r| r.id == target_id && r.mode == self.mode)
+        else {
+            return;
+        };
+        let item = self.rows.remove(from_idx);
+        let insert_idx = to_idx.min(self.rows.len());
+        self.rows.insert(insert_idx, item);
+        self.queue_sort = QueueSort::Imported;
+        cx.notify();
+    }
+
+    fn move_row_by(&mut self, id: u64, delta: isize, cx: &mut Context<Self>) {
+        if self.busy() || delta == 0 {
+            return;
+        }
+        let mode_indices: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| (r.mode == self.mode).then_some(i))
+            .collect();
+        let Some(pos) = mode_indices
+            .iter()
+            .position(|&row_idx| self.rows[row_idx].id == id)
+        else {
+            return;
+        };
+        let target_pos = pos as isize + delta;
+        if target_pos < 0 || target_pos as usize >= mode_indices.len() {
+            return;
+        }
+        self.rows
+            .swap(mode_indices[pos], mode_indices[target_pos as usize]);
+        self.queue_sort = QueueSort::Imported;
+        cx.notify();
     }
     fn toggle_select_all(&mut self, cx: &mut Context<Self>) {
         if self.busy() {
@@ -3368,9 +4341,27 @@ impl TrialWorkspace {
     }
 
     pub(super) fn new_ai_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target_group = match self.ai_assistant.group_filter {
+            Some(Some(gid)) => Some(gid),
+            _ => None,
+        };
+        self.new_ai_session_in_group(target_group, window, cx);
+    }
+
+    pub(super) fn new_ai_session_in_group(
+        &mut self,
+        group_id: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let agent_id = Some(self.ai_assistant.selected_agent.id().to_owned());
-        self.ai_assistant.store.create_session(agent_id);
+        self.ai_assistant
+            .store
+            .create_session_in_group(agent_id, group_id);
         self.ai_assistant.renaming_session_id = None;
+        self.ai_assistant.renaming_group_id = None;
+        self.ai_assistant.moving_session_id = None;
+        self.ai_assistant.editing_user_msg_id = None;
         self.close_ai_path_picker(cx);
         self.ai_assistant.agent_menu_open = false;
         self.ai_assistant.session_switched_at = cx.background_executor().now();
@@ -3381,6 +4372,345 @@ impl TrialWorkspace {
             .read(cx)
             .focus_handle(cx)
             .focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn create_ai_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_name = if self.english {
+            format!("Project {}", self.ai_assistant.store.groups.len() + 1)
+        } else {
+            format!("项目组 {}", self.ai_assistant.store.groups.len() + 1)
+        };
+        let gid = self.ai_assistant.store.create_group(default_name, None);
+        self.ai_assistant.group_filter = None;
+        self.ai_assistant.moving_session_id = None;
+        self.save_ai_store_async(cx);
+        self.begin_rename_ai_group(gid, window, cx);
+    }
+
+    pub(super) fn create_ai_group_and_move_session(
+        &mut self,
+        session_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let default_name = if self.english {
+            format!("Project {}", self.ai_assistant.store.groups.len() + 1)
+        } else {
+            format!("项目组 {}", self.ai_assistant.store.groups.len() + 1)
+        };
+        let gid = self.ai_assistant.store.create_group(default_name, None);
+        self.ai_assistant
+            .store
+            .move_session_to_group(session_id, Some(gid));
+        self.ai_assistant.group_filter = None;
+        self.ai_assistant.moving_session_id = None;
+        self.save_ai_store_async(cx);
+        self.begin_rename_ai_group(gid, window, cx);
+    }
+
+    pub(super) fn begin_rename_ai_group(
+        &mut self,
+        group_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self
+            .ai_assistant
+            .store
+            .groups
+            .iter()
+            .find(|g| g.id == group_id)
+        else {
+            return;
+        };
+        let current_name = group.display_name(self.english);
+        self.ai_assistant.sidebar_open = true;
+        if window.viewport_size().width < gpui_kit::px(1020.) {
+            self.ai_assistant.inspector_open = false;
+        }
+        self.ai_assistant.renaming_session_id = None;
+        self.ai_assistant.moving_session_id = None;
+        self.ai_assistant.renaming_group_id = Some(group_id);
+        self.ai_assistant
+            .rename_group_input
+            .update(cx, |input, cx| input.set_value(current_name, window, cx));
+        self.ai_assistant
+            .rename_group_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn commit_rename_ai_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(group_id) = self.ai_assistant.renaming_group_id.take() else {
+            return;
+        };
+        let next_name = self
+            .ai_assistant
+            .rename_group_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if !next_name.is_empty() && self.ai_assistant.store.rename_group(group_id, next_name) {
+            self.save_ai_store_async(cx);
+        }
+        self.ai_assistant
+            .prompt_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_rename_ai_group(&mut self, cx: &mut Context<Self>) {
+        if self.ai_assistant.renaming_group_id.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_ai_group_collapsed(&mut self, group_id: u64, cx: &mut Context<Self>) {
+        if self.ai_assistant.store.toggle_group_collapsed(group_id) {
+            self.save_ai_store_async(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cycle_ai_group_color(&mut self, group_id: u64, cx: &mut Context<Self>) {
+        if self.ai_assistant.store.cycle_group_color(group_id) {
+            self.save_ai_store_async(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn delete_ai_group(&mut self, group_id: u64, cx: &mut Context<Self>) {
+        if self.ai_assistant.renaming_group_id == Some(group_id) {
+            self.ai_assistant.renaming_group_id = None;
+        }
+        if self.ai_assistant.group_filter == Some(Some(group_id)) {
+            self.ai_assistant.group_filter = None;
+        }
+        if self.ai_assistant.store.delete_group(group_id) {
+            self.save_ai_store_async(cx);
+            self.notice = UiMessage::translated(
+                "已删除分组，组内对话已保留并归入未分组",
+                "Group deleted; conversations safely moved to Ungrouped",
+            );
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_ai_move_session_menu(&mut self, session_id: u64, cx: &mut Context<Self>) {
+        if self.ai_assistant.moving_session_id == Some(session_id) {
+            self.ai_assistant.moving_session_id = None;
+        } else {
+            self.ai_assistant.moving_session_id = Some(session_id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_ai_move_session_menu(&mut self, cx: &mut Context<Self>) {
+        if self.ai_assistant.moving_session_id.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn move_ai_session_to_group(
+        &mut self,
+        session_id: u64,
+        group_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_assistant.moving_session_id = None;
+        if self
+            .ai_assistant
+            .store
+            .move_session_to_group(session_id, group_id)
+        {
+            self.save_ai_store_async(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_ai_group_filter(
+        &mut self,
+        filter: Option<Option<u64>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_assistant.group_filter = filter;
+        self.ai_assistant.moving_session_id = None;
+        cx.notify();
+    }
+
+    pub(super) fn begin_edit_ai_user_message(
+        &mut self,
+        msg_id: u64,
+        text: String,
+        attachments: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai_assistant.running {
+            return;
+        }
+        self.ai_assistant.editing_user_msg_id = Some(msg_id);
+        for path in attachments {
+            if !self.ai_assistant.attached_files.contains(&path) {
+                self.ai_assistant.attached_files.push(path);
+            }
+        }
+        self.ai_assistant
+            .prompt_input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.ai_assistant
+            .prompt_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_edit_ai_user_message(&mut self, cx: &mut Context<Self>) {
+        if self.ai_assistant.editing_user_msg_id.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_ai_composer_paste(
+        &mut self,
+        clipboard: &ClipboardItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.ai_assistant.running {
+            return false;
+        }
+        let mut pasted_paths: Vec<PathBuf> = Vec::new();
+        for entry in &clipboard.entries {
+            match entry {
+                gpui_kit::ClipboardEntry::ExternalPaths(ext) => {
+                    for p in ext.paths() {
+                        if p.exists() && !pasted_paths.contains(p) {
+                            pasted_paths.push(p.clone());
+                        }
+                    }
+                }
+                gpui_kit::ClipboardEntry::Image(img) => {
+                    if !img.bytes.is_empty()
+                        && let Ok(dir) = crate::activity::data_dir()
+                    {
+                        let clip_dir = dir.join("ai-clipboard");
+                        if fs::create_dir_all(&clip_dir).is_ok() {
+                            let ext = match img.format {
+                                gpui_kit::ImageFormat::Png => "png",
+                                gpui_kit::ImageFormat::Jpeg => "jpg",
+                                gpui_kit::ImageFormat::Webp => "webp",
+                                gpui_kit::ImageFormat::Gif => "gif",
+                                gpui_kit::ImageFormat::Svg => "svg",
+                                gpui_kit::ImageFormat::Bmp => "bmp",
+                                _ => "png",
+                            };
+                            let ts = crate::ai_history::now_unix_ms();
+                            let out_path =
+                                clip_dir.join(format!("clipboard-{ts}-{}.{ext}", img.id));
+                            if fs::write(&out_path, &img.bytes).is_ok() {
+                                pasted_paths.push(out_path);
+                            }
+                        }
+                    }
+                }
+                gpui_kit::ClipboardEntry::String(s) => {
+                    if !pasted_paths.is_empty() {
+                        continue;
+                    }
+                    let lines: Vec<&str> = s
+                        .text()
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    if !lines.is_empty() && lines.len() <= 24 {
+                        let resolved: Vec<PathBuf> = lines
+                            .iter()
+                            .map(|l| l.trim_matches(|c| matches!(c, '"' | '\'')))
+                            .map(PathBuf::from)
+                            .filter(|p| p.is_absolute() && p.is_file())
+                            .collect();
+                        if resolved.len() == lines.len() {
+                            pasted_paths.extend(resolved);
+                        }
+                    }
+                }
+            }
+        }
+        if pasted_paths.is_empty() {
+            return false;
+        }
+        self.attach_ai_files(&pasted_paths, cx);
+        true
+    }
+
+    pub(super) fn sync_ai_recommended_settings(
+        &mut self,
+        msg_id: u64,
+        sync: crate::ai_history::RecommendedSettingsSync,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            self.notice = UiMessage::translated(
+                "当前有批处理正在运行，完成后再同步参数",
+                "Batch is running; sync parameters after it finishes",
+            );
+            cx.notify();
+            return;
+        }
+        if self.mode != sync.mode {
+            let old_offset = self.queue_scroll.0.borrow().base_handle.offset();
+            self.queue_scroll_offsets.insert(self.mode, old_offset);
+            self.mode_direction = if Self::mode_order(sync.mode) > Self::mode_order(self.mode) {
+                1
+            } else {
+                -1
+            };
+            self.mode_started = cx.background_executor().now();
+            self.mode = sync.mode;
+            self.param_tab = ParamTab::General;
+            self.multi_selected.clear();
+            self.selection_anchor = None;
+            let restored = self
+                .queue_scroll_offsets
+                .get(&sync.mode)
+                .copied()
+                .unwrap_or_default();
+            self.queue_scroll
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(restored);
+            let next_sel = self.rows.iter().find(|r| r.mode == sync.mode).map(|r| r.id);
+            self.set_selected(next_sel, cx);
+        }
+        *self.current_mut() = sync.settings;
+        self.load_editor(window, cx);
+        self.ai_assistant.synced_msg_id = Some(msg_id);
+        let tags = sync.summary_tags.join(" · ");
+        self.notice = UiMessage::translated(
+            format!("已填入参数检验器（可微调）：{tags}"),
+            format!("Synced to Inspector for fine-tuning: {tags}"),
+        );
+        self.ai_assistant.synced_feedback_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2200))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.ai_assistant.synced_msg_id == Some(msg_id) {
+                    this.ai_assistant.synced_msg_id = None;
+                    cx.notify();
+                }
+            });
+        }));
         cx.notify();
     }
 
@@ -3404,6 +4734,9 @@ impl TrialWorkspace {
         }
         self.ai_assistant.store.active_session_id = session_id;
         self.ai_assistant.renaming_session_id = None;
+        self.ai_assistant.renaming_group_id = None;
+        self.ai_assistant.moving_session_id = None;
+        self.ai_assistant.editing_user_msg_id = None;
         self.close_ai_path_picker(cx);
         self.ai_assistant.agent_menu_open = false;
         self.ai_assistant.session_switched_at = cx.background_executor().now();
@@ -3424,6 +4757,12 @@ impl TrialWorkspace {
         }
         if self.ai_assistant.renaming_session_id == Some(session_id) {
             self.ai_assistant.renaming_session_id = None;
+        }
+        if self.ai_assistant.moving_session_id == Some(session_id) {
+            self.ai_assistant.moving_session_id = None;
+        }
+        if self.ai_assistant.store.active_session_id == session_id {
+            self.ai_assistant.editing_user_msg_id = None;
         }
         if self.ai_assistant.store.delete_session(session_id) {
             self.ai_assistant
@@ -4505,6 +5844,15 @@ impl TrialWorkspace {
         }
 
         let session_id = self.ai_assistant.store.active_session_id;
+        if let Some(edit_msg_id) = self.ai_assistant.editing_user_msg_id.take() {
+            self.ai_assistant
+                .store
+                .truncate_session_from_message(session_id, edit_msg_id);
+            self.ai_assistant
+                .markdown_views
+                .borrow_mut()
+                .retain(|&(sid, _), _| sid != session_id);
+        }
         let mut conversation_history: Vec<(String, String)> = self
             .ai_assistant
             .store
@@ -5232,6 +6580,8 @@ impl TrialWorkspace {
             .retain(|id, _| self.rows.iter().any(|r| r.scope == *id));
         self.folder_scopes
             .retain(|_, scope| self.settings.contains_key(scope));
+        self.multi_selected
+            .retain(|id| self.rows.iter().any(|r| r.id == *id));
     }
 
     pub(super) fn inspect_row_metadata(

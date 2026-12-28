@@ -43,7 +43,7 @@ type Rect = Bounds<Pixels>;
 type Measured = Rc<Cell<Rect>>;
 use crate::design_tokens::scaled_px as px;
 
-fn file_size(bytes: u64) -> String {
+pub(super) fn file_size(bytes: u64) -> String {
     for (unit, divisor) in [("GiB", 1_u64 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)] {
         if bytes >= divisor {
             return format!("{:.1} {unit}", bytes as f64 / divisor as f64);
@@ -602,6 +602,54 @@ fn sliding_control(
         .child(track)
 }
 
+#[derive(Clone)]
+struct QueueRowDrag {
+    row_id: u64,
+    title: String,
+}
+
+struct QueueRowDragPreview {
+    title: String,
+}
+
+impl Render for QueueRowDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        div()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(Radius::CONTROL)
+            .bg(if dark {
+                gpui_kit::rgb(0x252b38)
+            } else {
+                gpui_kit::rgb(0xffffff)
+            })
+            .border_1()
+            .border_color(cx.theme().primary.opacity(0.7))
+            .shadow_md()
+            .caption()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(cx.theme().foreground)
+            .max_w(px(220.))
+            .truncate()
+            .child(self.title.clone())
+    }
+}
+
+fn format_size_delta(input_bytes: u64, output_bytes: u64) -> (String, i32) {
+    if input_bytes == 0 || output_bytes == 0 {
+        return (file_size(output_bytes), 0);
+    }
+    let pct =
+        (((output_bytes as f64 - input_bytes as f64) / input_bytes as f64) * 100.0).round() as i32;
+    let label = format!(
+        "{} → {} ({pct:+}%)",
+        file_size(input_bytes),
+        file_size(output_bytes)
+    );
+    (label, pct)
+}
+
 impl TrialWorkspace {
     fn field_id(index: usize) -> &'static str {
         [
@@ -633,6 +681,31 @@ impl TrialWorkspace {
             "trial.pdf-margin",
             "trial.pdf-watermark",
             "trial.pdf-max-dim",
+            "trial.speed",
+            "trial.audio-fade-in",
+            "trial.audio-fade-out",
+            "trial.wm-opacity",
+            "trial.wm-scale",
+            "trial.wm-margin",
+            "trial.sub-font-size",
+            "trial.sub-margin-v",
+            "trial.icon-radius",
+            "trial.icon-padding",
+            "trial.icon-sizes",
+            "trial.alpha-dilate",
+            "trial.audio-sample-rate",
+            "trial.audio-highpass",
+            "trial.lut-intensity",
+            "trial.audio-delay-ms",
+            "trial.audio-silence-db",
+            "trial.video-fade-in",
+            "trial.video-fade-out",
+            "trial.text-wm-text",
+            "trial.text-wm-font-size",
+            "trial.text-wm-color",
+            "trial.text-wm-opacity",
+            "trial.text-wm-margin",
+            "trial.ext-audio-vol",
         ][index]
     }
 
@@ -646,7 +719,15 @@ impl TrialWorkspace {
         let id = Self::field_id(index);
         let numeric = !matches!(
             index,
-            OUTPUT | PATTERN | ENCODER_PROFILE | EXTRA_OPTIONS | PDF_PAGES | PDF_WATERMARK
+            OUTPUT
+                | PATTERN
+                | ENCODER_PROFILE
+                | EXTRA_OPTIONS
+                | PDF_PAGES
+                | PDF_WATERMARK
+                | ICON_SIZES
+                | TEXT_WM_TEXT
+                | TEXT_WM_COLOR
         );
         let invalid = self.is_field_invalid(index);
         let editor = input_field_invalid(
@@ -1247,6 +1328,116 @@ impl TrialWorkspace {
                     .child(label),
             )
             .child(div().flex_1().min_w_0().child(control))
+    }
+
+    /// Hybrid preset dropdown + direct custom numeric input composite row (`kv_combo_number`).
+    /// Picking a preset immediately applies it and syncs the numeric field; typing any valid
+    /// value switches the preset dropdown indicator to "Custom" without blocking free input.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_combo_number(
+        &self,
+        label: &'static str,
+        dropdown_id: &'static str,
+        dropdown_aria: &'static str,
+        preset_labels: Vec<String>,
+        matched_preset: Option<usize>,
+        field_index: usize,
+        unit: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_preset: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Div {
+        let fid = Self::field_id(field_index);
+        let invalid = self.is_field_invalid(field_index);
+        let trigger_override = matched_preset
+            .is_none()
+            .then(|| self.text("自定义", "Custom").to_owned());
+        let dropdown = self.dropdown_inner(
+            dropdown_id,
+            dropdown_aria,
+            preset_labels,
+            trigger_override,
+            matched_preset.unwrap_or(0),
+            self.busy(),
+            window,
+            cx,
+            move |this, idx, window, cx| {
+                on_preset(this, idx, window, cx);
+                this.load_editor(window, cx);
+                cx.notify();
+            },
+        );
+        let editor = input_field_invalid(
+            &self.fields[field_index],
+            fid,
+            Input::new(&self.fields[field_index])
+                .id(fid)
+                .accessibility_id(fid)
+                .aria_label(label)
+                .disabled(self.busy()),
+            !self.busy(),
+            invalid,
+            window,
+            cx,
+        );
+        let combo = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .w_full()
+            .min_w_0()
+            .child(div().flex_1().min_w(px(68.)).child(dropdown))
+            .child(div().w(px(64.)).flex_none().child(editor))
+            .when(!unit.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(scaled_px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(unit),
+                )
+            });
+        self.kv_row(label, combo, cx)
+    }
+
+    /// Subtle inline preflight hint shown beside parameters affected by container/mode constraints.
+    fn inline_preflight_hint(&self, warn: bool, message: impl Into<String>, cx: &App) -> Div {
+        let dark = cx.theme().mode.is_dark();
+        let (bg, border, fg) = if warn {
+            let c = cx.theme().button_warning;
+            (
+                c.opacity(if dark { 0.14 } else { 0.12 }),
+                c.opacity(if dark { 0.42 } else { 0.45 }),
+                if dark {
+                    gpui_kit::Hsla::from(gpui_kit::rgb(0xf6c373))
+                } else {
+                    gpui_kit::Hsla::from(gpui_kit::rgb(0x9a5800))
+                },
+            )
+        } else {
+            let c = cx.theme().primary;
+            (
+                c.opacity(if dark { 0.10 } else { 0.06 }),
+                c.opacity(if dark { 0.28 } else { 0.20 }),
+                if dark {
+                    cx.theme().sidebar_primary_foreground
+                } else {
+                    cx.theme().muted_foreground
+                },
+            )
+        };
+        div()
+            .w_full()
+            .px(px(8.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .text_size(scaled_px(11.))
+            .line_height(scaled_px(15.))
+            .text_color(fg)
+            .child(message.into())
     }
 
     fn compact_field(
@@ -1963,6 +2154,7 @@ impl TrialWorkspace {
                             cur.watermark_position = core::WatermarkPosition::TopRight;
                             cur.watermark_opacity = 0.75;
                             cur.watermark_scale_percent = 15;
+                            cur.watermark_margin_px = 16;
                         },
                         cx,
                     )
@@ -2032,26 +2224,11 @@ impl TrialWorkspace {
                     ];
                     let opacities = [(40u8, "40%"), (60, "60%"), (75, "75%"), (100, "100%")];
                     let current_op = (s.watermark_opacity * 100.0).round() as u8;
-                    let snapped_op = opacities
-                        .iter()
-                        .min_by_key(|(v, _)| v.abs_diff(current_op))
-                        .map_or(75, |(v, _)| *v);
                     let scales = [(10u32, "10%"), (15, "15%"), (25, "25%"), (35, "35%")];
-                    let snapped_scale = scales
-                        .iter()
-                        .min_by_key(|(v, _)| v.abs_diff(s.watermark_scale_percent))
-                        .map_or(15, |(v, _)| *v);
+                    let margins = [(8u32, "8px"), (16, "16px"), (24, "24px"), (36, "36px")];
                     let pos_idx = positions
                         .iter()
                         .position(|(v, _)| *v == s.watermark_position)
-                        .unwrap_or(1);
-                    let op_idx = opacities
-                        .iter()
-                        .position(|(v, _)| *v == snapped_op)
-                        .unwrap_or(2);
-                    let sc_idx = scales
-                        .iter()
-                        .position(|(v, _)| *v == snapped_scale)
                         .unwrap_or(1);
                     let wm_controls = div()
                         .flex()
@@ -2076,45 +2253,62 @@ impl TrialWorkspace {
                             ),
                             cx,
                         ))
-                        .child(self.kv_row(
+                        .child(self.kv_combo_number(
                             self.text("不透明度", "Opacity"),
-                            self.dropdown(
-                                "trial-wm-op",
-                                self.text("水印不透明度", "Watermark opacity"),
-                                opacities.iter().map(|(_, l)| (*l).to_owned()).collect(),
-                                op_idx,
-                                self.busy(),
-                                window,
-                                cx,
-                                move |this, idx, _, cx| {
-                                    if let Some((v, _)) = opacities.get(idx) {
-                                        this.current_mut().watermark_opacity =
-                                            f32::from(*v) / 100.0;
-                                        cx.notify();
-                                    }
-                                },
-                            ),
+                            "trial-wm-op",
+                            self.text("水印不透明度", "Watermark opacity"),
+                            opacities.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                            opacities.iter().position(|(v, _)| *v == current_op),
+                            WM_OPACITY,
+                            "%",
+                            window,
                             cx,
+                            move |this, idx, _, _| {
+                                if let Some((v, _)) = opacities.get(idx) {
+                                    this.current_mut().watermark_opacity = f32::from(*v) / 100.0;
+                                }
+                            },
                         ))
-                        .child(self.kv_row(
-                            self.text("宽度比例", "Scale"),
-                            self.dropdown(
+                        .child(
+                            self.kv_combo_number(
+                                self.text("宽度比例", "Scale"),
                                 "trial-wm-scale",
                                 self.text("水印宽度比例", "Watermark scale"),
                                 scales.iter().map(|(_, l)| (*l).to_owned()).collect(),
-                                sc_idx,
-                                self.busy(),
+                                scales
+                                    .iter()
+                                    .position(|(v, _)| *v == s.watermark_scale_percent),
+                                WM_SCALE,
+                                "%",
                                 window,
                                 cx,
-                                move |this, idx, _, cx| {
+                                move |this, idx, _, _| {
                                     if let Some((v, _)) = scales.get(idx) {
                                         this.current_mut().watermark_scale_percent = *v;
-                                        cx.notify();
                                     }
                                 },
                             ),
-                            cx,
-                        ));
+                        )
+                        .child(
+                            self.kv_combo_number(
+                                self.text("边缘边距", "Margin"),
+                                "trial-wm-margin",
+                                self.text("水印边距 (px)", "Watermark margin (px)"),
+                                margins.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                margins
+                                    .iter()
+                                    .position(|(v, _)| *v == s.watermark_margin_px),
+                                WM_MARGIN,
+                                "px",
+                                window,
+                                cx,
+                                move |this, idx, _, _| {
+                                    if let Some((v, _)) = margins.get(idx) {
+                                        this.current_mut().watermark_margin_px = *v;
+                                    }
+                                },
+                            ),
+                        );
                     wm_card = wm_card.child(motion::wrap_collapse(
                         has_wm,
                         progress,
@@ -2125,6 +2319,260 @@ impl TrialWorkspace {
                     ));
                 }
                 wm_card
+            })
+            .child({
+                let has_twm = !s.text_watermark.trim().is_empty();
+                let mut twm_card = self
+                    .param_card_resettable(
+                        self.text("纯文字水印", "Text watermark"),
+                        has_twm,
+                        "trial-reset-text-watermark",
+                        |this, _, _| {
+                            let cur = this.current_mut();
+                            cur.text_watermark.clear();
+                            cur.text_watermark_position = core::WatermarkPosition::BottomRight;
+                            cur.text_watermark_font_size = 36;
+                            cur.text_watermark_color = "#FFFFFF".into();
+                            cur.text_watermark_opacity = 0.85;
+                            cur.text_watermark_margin_px = 24;
+                        },
+                        cx,
+                    )
+                    .child(self.compact_field(
+                        TEXT_WM_TEXT,
+                        self.text("水印文字（留空关闭）", "Watermark text (blank = off)"),
+                        window,
+                        cx,
+                    ));
+                if let Some((progress, alpha, measure)) =
+                    motion::collapse_progress("trial-twm-controls-collapse", has_twm, window, cx)
+                {
+                    let positions = [
+                        (core::WatermarkPosition::TopLeft, self.text("左上", "TL")),
+                        (core::WatermarkPosition::TopRight, self.text("右上", "TR")),
+                        (core::WatermarkPosition::BottomLeft, self.text("左下", "BL")),
+                        (
+                            core::WatermarkPosition::BottomRight,
+                            self.text("右下", "BR"),
+                        ),
+                        (core::WatermarkPosition::Center, self.text("居中", "Ctr")),
+                    ];
+                    let pos_idx = positions
+                        .iter()
+                        .position(|(v, _)| *v == s.text_watermark_position)
+                        .unwrap_or(3);
+                    let font_sizes = [(24u32, "24px"), (36, "36px"), (48, "48px"), (72, "72px")];
+                    let opacities = [(40u8, "40%"), (65, "65%"), (85, "85%"), (100, "100%")];
+                    let cur_twm_op = (s.text_watermark_opacity * 100.0).round() as u8;
+                    let margins = [(12u32, "12px"), (24, "24px"), (40, "40px"), (64, "64px")];
+                    let swatches: [(&'static str, u32); 4] = [
+                        ("#FFFFFF", 0xffffff),
+                        ("#000000", 0x111111),
+                        ("#FFD43B", 0xffd43b),
+                        ("#FF5A5F", 0xff5a5f),
+                    ];
+                    let color_row =
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .w_full()
+                            .min_w_0()
+                            .children(swatches.into_iter().enumerate().map(
+                                |(si, (hex, rgb_hex))| {
+                                    let active = s.text_watermark_color.eq_ignore_ascii_case(hex);
+                                    div()
+                                        .id(("trial-twm-swatch", si))
+                                        .size(px(20.))
+                                        .rounded_full()
+                                        .bg(gpui_kit::rgb(rgb_hex))
+                                        .border_1()
+                                        .border_color(if active {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().border
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if !this.busy() {
+                                                this.current_mut().text_watermark_color =
+                                                    hex.to_owned();
+                                                this.load_editor(window, cx);
+                                                cx.notify();
+                                            }
+                                        }))
+                                },
+                            ))
+                            .child(
+                                div().flex_1().min_w(px(72.)).child(input_field_invalid(
+                                    &self.fields[TEXT_WM_COLOR],
+                                    Self::field_id(TEXT_WM_COLOR),
+                                    Input::new(&self.fields[TEXT_WM_COLOR])
+                                        .id(Self::field_id(TEXT_WM_COLOR))
+                                        .accessibility_id(Self::field_id(TEXT_WM_COLOR))
+                                        .disabled(self.busy()),
+                                    !self.busy(),
+                                    self.is_field_invalid(TEXT_WM_COLOR),
+                                    window,
+                                    cx,
+                                )),
+                            );
+                    let twm_controls = div()
+                        .flex()
+                        .flex_col()
+                        .gap(Space::CONTROL)
+                        .child(self.kv_row(
+                            self.text("文字位置", "Position"),
+                            self.dropdown(
+                                "trial-twm-pos",
+                                self.text("文字水印位置", "Text watermark position"),
+                                positions.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                pos_idx,
+                                self.busy(),
+                                window,
+                                cx,
+                                move |this, idx, _, cx| {
+                                    if let Some((v, _)) = positions.get(idx) {
+                                        this.current_mut().text_watermark_position = *v;
+                                        cx.notify();
+                                    }
+                                },
+                            ),
+                            cx,
+                        ))
+                        .child(
+                            self.kv_combo_number(
+                                self.text("文字字号", "Font size"),
+                                "trial-twm-size",
+                                self.text("文字水印字号", "Text watermark font size"),
+                                font_sizes.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                font_sizes
+                                    .iter()
+                                    .position(|(v, _)| *v == s.text_watermark_font_size),
+                                TEXT_WM_FONT_SIZE,
+                                "px",
+                                window,
+                                cx,
+                                move |this, idx, _, _| {
+                                    if let Some((v, _)) = font_sizes.get(idx) {
+                                        this.current_mut().text_watermark_font_size = *v;
+                                    }
+                                },
+                            ),
+                        )
+                        .child(self.kv_row(self.text("文字颜色", "Color"), color_row, cx))
+                        .child(self.kv_combo_number(
+                            self.text("不透明度", "Opacity"),
+                            "trial-twm-op",
+                            self.text("文字水印透明度", "Text watermark opacity"),
+                            opacities.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                            opacities.iter().position(|(v, _)| *v == cur_twm_op),
+                            TEXT_WM_OPACITY,
+                            "%",
+                            window,
+                            cx,
+                            move |this, idx, _, _| {
+                                if let Some((v, _)) = opacities.get(idx) {
+                                    this.current_mut().text_watermark_opacity =
+                                        f32::from(*v) / 100.0;
+                                }
+                            },
+                        ))
+                        .child(
+                            self.kv_combo_number(
+                                self.text("边缘边距", "Margin"),
+                                "trial-twm-margin",
+                                self.text("文字水印边距", "Text watermark margin"),
+                                margins.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                margins
+                                    .iter()
+                                    .position(|(v, _)| *v == s.text_watermark_margin_px),
+                                TEXT_WM_MARGIN,
+                                "px",
+                                window,
+                                cx,
+                                move |this, idx, _, _| {
+                                    if let Some((v, _)) = margins.get(idx) {
+                                        this.current_mut().text_watermark_margin_px = *v;
+                                    }
+                                },
+                            ),
+                        );
+                    twm_card = twm_card.child(motion::wrap_collapse(
+                        has_twm,
+                        progress,
+                        alpha,
+                        &measure,
+                        px(8.),
+                        twm_controls,
+                    ));
+                }
+                twm_card
+            })
+            .child({
+                let vfade_mod = s.video_fade_in > 0.01 || s.video_fade_out > 0.01;
+                let vfade_presets = [
+                    (0u16, self.text("关", "Off")),
+                    (5, "0.5s"),
+                    (10, "1.0s"),
+                    (20, "2.0s"),
+                    (30, "3.0s"),
+                ];
+                let in_ds = (s.video_fade_in * 10.0).round() as u16;
+                let out_ds = (s.video_fade_out * 10.0).round() as u16;
+                let in_match = ((s.video_fade_in * 10.0) - f64::from(in_ds))
+                    .abs()
+                    .lt(&0.05)
+                    .then(|| vfade_presets.iter().position(|(v, _)| *v == in_ds))
+                    .flatten();
+                let out_match = ((s.video_fade_out * 10.0) - f64::from(out_ds))
+                    .abs()
+                    .lt(&0.05)
+                    .then(|| vfade_presets.iter().position(|(v, _)| *v == out_ds))
+                    .flatten();
+                self.param_card_resettable(
+                    self.text("画面淡入 / 淡出", "Video fade in / out"),
+                    vfade_mod,
+                    "trial-reset-video-fade",
+                    |this, _, _| {
+                        let cur = this.current_mut();
+                        cur.video_fade_in = 0.0;
+                        cur.video_fade_out = 0.0;
+                    },
+                    cx,
+                )
+                .child(self.kv_combo_number(
+                    self.text("画面淡入", "Fade in"),
+                    "trial-video-fade-in",
+                    self.text("画面淡入时长 (秒)", "Video fade-in duration (s)"),
+                    vfade_presets.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                    in_match,
+                    VIDEO_FADE_IN,
+                    "s",
+                    window,
+                    cx,
+                    move |this, idx, _, _| {
+                        if let Some((v, _)) = vfade_presets.get(idx) {
+                            this.current_mut().video_fade_in = f64::from(*v) / 10.0;
+                        }
+                    },
+                ))
+                .child(self.kv_combo_number(
+                    self.text("画面淡出", "Fade out"),
+                    "trial-video-fade-out",
+                    self.text("画面淡出时长 (秒)", "Video fade-out duration (s)"),
+                    vfade_presets.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                    out_match,
+                    VIDEO_FADE_OUT,
+                    "s",
+                    window,
+                    cx,
+                    move |this, idx, _, _| {
+                        if let Some((v, _)) = vfade_presets.get(idx) {
+                            this.current_mut().video_fade_out = f64::from(*v) / 10.0;
+                        }
+                    },
+                ))
             })
     }
 
@@ -2183,7 +2631,17 @@ impl TrialWorkspace {
                             parameter_help::TEN_BIT,
                             cx,
                         ),
-                ),
+                )
+                .when(s.hw_accel != core::HardwareAccel::Software, |card| {
+                    card.child(self.inline_preflight_hint(
+                        false,
+                        self.text(
+                            "10-bit 色深需切换为软件 (CPU) 编码",
+                            "10-bit color depth requires Software (CPU) encoding",
+                        ),
+                        cx,
+                    ))
+                }),
             )
             .child(
                 self.param_card_resettable(
@@ -2448,8 +2906,11 @@ impl TrialWorkspace {
                 (core::AudioMixdown::Mono, self.text("单声道", "Mono")),
                 (core::AudioMixdown::Surround51, "5.1"),
             ];
-            let rates: [(u32, &'static str); 4] = [
+            let rates: [(u32, &'static str); 7] = [
                 (0, self.text("自动", "Auto")),
+                (16000, "16k"),
+                (22050, "22.05k"),
+                (32000, "32k"),
                 (44100, "44.1k"),
                 (48000, "48k"),
                 (96000, "96k"),
@@ -2458,10 +2919,7 @@ impl TrialWorkspace {
                 .iter()
                 .position(|(v, _)| *v == s.audio_mixdown)
                 .unwrap_or(0);
-            let rate_idx = rates
-                .iter()
-                .position(|(v, _)| *v == s.audio_sample_rate)
-                .unwrap_or(0);
+            let rate_match = rates.iter().position(|(v, _)| *v == s.audio_sample_rate);
             let mix_block = self.kv_row(
                 self.text("声道混音", "Mixdown"),
                 self.dropdown(
@@ -2481,24 +2939,21 @@ impl TrialWorkspace {
                 ),
                 cx,
             );
-            let rate_block = self.kv_row(
+            let rate_block = self.kv_combo_number(
                 self.text("采样率", "Sample rate"),
-                self.dropdown(
-                    "trial-audio-rate",
-                    self.text("采样率 (Hz)", "Sample rate"),
-                    rates.iter().map(|(_, l)| (*l).to_owned()).collect(),
-                    rate_idx,
-                    self.busy(),
-                    window,
-                    cx,
-                    move |this, idx, _, cx| {
-                        if let Some((v, _)) = rates.get(idx) {
-                            this.current_mut().audio_sample_rate = *v;
-                            cx.notify();
-                        }
-                    },
-                ),
+                "trial-audio-rate",
+                self.text("采样率 (Hz)", "Sample rate (Hz)"),
+                rates.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                rate_match,
+                AUDIO_SAMPLE_RATE,
+                "Hz",
+                window,
                 cx,
+                move |this, idx, _, _| {
+                    if let Some((v, _)) = rates.get(idx) {
+                        this.current_mut().audio_sample_rate = *v;
+                    }
+                },
             );
             if audio_only {
                 adv_audio_body = adv_audio_body.child(mix_block).child(rate_block);
@@ -2534,21 +2989,56 @@ impl TrialWorkspace {
             }
 
             let fade_choices = [
-                (0u8, self.text("关", "Off")),
+                (0u16, self.text("关", "Off")),
                 (5, "0.5s"),
                 (15, "1.5s"),
-                (30, "3s"),
+                (30, "3.0s"),
             ];
-            let current_fade = ((s.audio_fade_in.max(s.audio_fade_out)) * 10.0).round() as u8;
-            let snapped_fade = fade_choices
-                .iter()
-                .min_by_key(|(v, _)| v.abs_diff(current_fade))
-                .map_or(0, |(v, _)| *v);
+            let fade_in_ds = (s.audio_fade_in * 10.0).round() as u16;
+            let fade_out_ds = (s.audio_fade_out * 10.0).round() as u16;
+            let fade_in_match = ((s.audio_fade_in * 10.0) - f64::from(fade_in_ds))
+                .abs()
+                .lt(&0.05)
+                .then(|| fade_choices.iter().position(|(v, _)| *v == fade_in_ds))
+                .flatten();
+            let fade_out_match = ((s.audio_fade_out * 10.0) - f64::from(fade_out_ds))
+                .abs()
+                .lt(&0.05)
+                .then(|| fade_choices.iter().position(|(v, _)| *v == fade_out_ds))
+                .flatten();
+            let hpf_choices = [
+                (0u32, self.text("关", "Off")),
+                (60, "60Hz"),
+                (80, "80Hz"),
+                (100, "100Hz"),
+                (120, "120Hz"),
+            ];
+            let delay_choices = [
+                (-500i32, "-500ms"),
+                (-200, "-200ms"),
+                (0, "0ms"),
+                (200, "+200ms"),
+                (500, "+500ms"),
+            ];
+            let silence_choices = [
+                (-50i32, "-50dB"),
+                (-40, "-40dB"),
+                (-30, "-30dB"),
+                (-20, "-20dB"),
+            ];
+            let silence_int = s.audio_silence_threshold_db.round() as i32;
+            let silence_match = (s.audio_silence_threshold_db - silence_int as f32)
+                .abs()
+                .lt(&0.05)
+                .then(|| silence_choices.iter().position(|(v, _)| *v == silence_int))
+                .flatten();
             let vol_modified = s.audio_gain_db.abs() > 0.05
                 || s.audio_normalize
                 || s.audio_compress
                 || s.audio_remove_vocals
                 || s.audio_trim_silence
+                || s.audio_highpass_hz > 0
+                || s.audio_delay_ms != 0
                 || s.audio_fade_in > 0.01
                 || s.audio_fade_out > 0.01;
             let vol_body = div()
@@ -2623,19 +3113,6 @@ impl TrialWorkspace {
                             window,
                             cx,
                         ))
-                        .child(checkbox(
-                            "trial-audio-highpass",
-                            self.text("80 Hz 低切去闷声 / 风噪", "80 Hz rumble highpass"),
-                            s.audio_highpass_hz > 0,
-                            self.busy(),
-                            cx.listener(|this, checked: &bool, _, cx| {
-                                this.current_mut().audio_highpass_hz =
-                                    if *checked { 80 } else { 0 };
-                                cx.notify();
-                            }),
-                            window,
-                            cx,
-                        ))
                         .when(audio_only, |el| {
                             el.child(checkbox(
                                 "trial-audio-preserve-cover",
@@ -2651,31 +3128,115 @@ impl TrialWorkspace {
                             ))
                         }),
                 )
-                .child(
-                    self.kv_row(
-                        self.text("淡入淡出", "Fade in/out"),
-                        self.dropdown(
-                            "trial-audio-fade",
-                            self.text("首尾淡入 / 淡出时长", "Fade in / out duration"),
-                            fade_choices.iter().map(|(_, l)| (*l).to_owned()).collect(),
-                            fade_choices
-                                .iter()
-                                .position(|(v, _)| *v == snapped_fade)
-                                .unwrap_or(0),
-                            self.busy(),
-                            window,
-                            cx,
-                            move |this, idx, _, cx| {
-                                if let Some((v, _)) = fade_choices.get(idx) {
-                                    let secs = f64::from(*v) / 10.0;
-                                    let cur = this.current_mut();
-                                    cur.audio_fade_in = secs;
-                                    cur.audio_fade_out = secs;
-                                    cx.notify();
-                                }
-                            },
-                        ),
+                .children(
+                    motion::collapse_progress(
+                        "trial-audio-silence-db-collapse",
+                        s.audio_trim_silence,
+                        window,
                         cx,
+                    )
+                    .map(|(prog, alpha, measure)| {
+                        motion::wrap_collapse(
+                            s.audio_trim_silence,
+                            prog,
+                            alpha,
+                            &measure,
+                            px(8.),
+                            self.kv_combo_number(
+                                self.text("静音阈值", "Silence dB"),
+                                "trial-audio-silence-db",
+                                self.text("静音裁剪阈值 (dB)", "Silence trim threshold (dB)"),
+                                silence_choices
+                                    .iter()
+                                    .map(|(_, l)| (*l).to_owned())
+                                    .collect(),
+                                silence_match,
+                                AUDIO_SILENCE_DB,
+                                "dB",
+                                window,
+                                cx,
+                                move |this, idx, _, _| {
+                                    if let Some((v, _)) = silence_choices.get(idx) {
+                                        this.current_mut().audio_silence_threshold_db = *v as f32;
+                                    }
+                                },
+                            ),
+                        )
+                    }),
+                )
+                .child(
+                    self.kv_combo_number(
+                        self.text("高通低切", "Highpass"),
+                        "trial-audio-highpass",
+                        self.text(
+                            "高通滤波频率 (去闷声/风噪)",
+                            "Highpass filter frequency (Hz)",
+                        ),
+                        hpf_choices.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                        hpf_choices
+                            .iter()
+                            .position(|(v, _)| *v == s.audio_highpass_hz),
+                        AUDIO_HIGHPASS,
+                        "Hz",
+                        window,
+                        cx,
+                        move |this, idx, _, _| {
+                            if let Some((v, _)) = hpf_choices.get(idx) {
+                                this.current_mut().audio_highpass_hz = *v;
+                            }
+                        },
+                    ),
+                )
+                .child(self.kv_combo_number(
+                    self.text("音频淡入", "Fade in"),
+                    "trial-audio-fade-in",
+                    self.text("音频首部淡入时长", "Audio fade-in duration"),
+                    fade_choices.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                    fade_in_match,
+                    AUDIO_FADE_IN,
+                    "s",
+                    window,
+                    cx,
+                    move |this, idx, _, _| {
+                        if let Some((v, _)) = fade_choices.get(idx) {
+                            this.current_mut().audio_fade_in = f64::from(*v) / 10.0;
+                        }
+                    },
+                ))
+                .child(self.kv_combo_number(
+                    self.text("音频淡出", "Fade out"),
+                    "trial-audio-fade-out",
+                    self.text("音频尾部淡出时长", "Audio fade-out duration"),
+                    fade_choices.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                    fade_out_match,
+                    AUDIO_FADE_OUT,
+                    "s",
+                    window,
+                    cx,
+                    move |this, idx, _, _| {
+                        if let Some((v, _)) = fade_choices.get(idx) {
+                            this.current_mut().audio_fade_out = f64::from(*v) / 10.0;
+                        }
+                    },
+                ))
+                .child(
+                    self.kv_combo_number(
+                        self.text("音频偏移", "A/V delay"),
+                        "trial-audio-delay",
+                        self.text("声画偏移校正 (ms)", "Audio sync offset (ms)"),
+                        delay_choices.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                        delay_choices
+                            .iter()
+                            .position(|(v, _)| *v == s.audio_delay_ms),
+                        AUDIO_DELAY_MS,
+                        "ms",
+                        window,
+                        cx,
+                        move |this, idx, _, _| {
+                            if let Some((v, _)) = delay_choices.get(idx) {
+                                this.current_mut().audio_delay_ms = *v;
+                            }
+                        },
                     ),
                 );
             if audio_only {
@@ -2694,6 +3255,12 @@ impl TrialWorkspace {
                 }
                 if s.audio_remove_vocals {
                     vol_tags.push(self.text("去人声", "No vocals").into());
+                }
+                if s.audio_highpass_hz > 0 {
+                    vol_tags.push(format!("{}Hz", s.audio_highpass_hz));
+                }
+                if s.audio_delay_ms != 0 {
+                    vol_tags.push(format!("{:+}ms", s.audio_delay_ms));
                 }
                 let vol_summary = if vol_tags.is_empty() {
                     self.text("原声无处理", "Dry").into()
@@ -2722,6 +3289,9 @@ impl TrialWorkspace {
                             cur.audio_compress = false;
                             cur.audio_remove_vocals = false;
                             cur.audio_trim_silence = false;
+                            cur.audio_silence_threshold_db = -40.;
+                            cur.audio_highpass_hz = 0;
+                            cur.audio_delay_ms = 0;
                             cur.audio_fade_in = 0.;
                             cur.audio_fade_out = 0.;
                         },
@@ -2742,6 +3312,166 @@ impl TrialWorkspace {
                     transcode_col,
                 ));
             }
+        }
+        if !audio_only && s.format != Format::Gif {
+            let has_ext_audio = !s.external_audio_path.trim().is_empty();
+            let ext_audio_name = if has_ext_audio {
+                std::path::Path::new(&s.external_audio_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| s.external_audio_path.clone())
+            } else {
+                self.text(
+                    "未选择外挂音轨 (.mp3 / .wav / .m4a / .flac)",
+                    "No external audio track selected",
+                )
+                .to_owned()
+            };
+            let mut ext_audio_card = self
+                .param_card_resettable(
+                    self.text(
+                        "外挂音轨 (替换 / 混音)",
+                        "External audio track (replace / mix)",
+                    ),
+                    has_ext_audio,
+                    "trial-reset-ext-audio",
+                    |this, _, _| {
+                        let cur = this.current_mut();
+                        cur.external_audio_path.clear();
+                        cur.external_audio_mode = core::ExternalAudioMode::Replace;
+                        cur.external_audio_volume_db = 0.0;
+                        cur.external_audio_loop = true;
+                    },
+                    cx,
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(Space::TIGHT)
+                        .child(
+                            ui_button::compact_action(
+                                "trial-pick-ext-audio",
+                                Treatment::Secondary,
+                                cx,
+                            )
+                            .h(px(28.))
+                            .caption()
+                            .label(self.text("选择音轨", "Choose audio"))
+                            .disabled(self.busy())
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.pick_aux_file(window, cx, |this, path, _, cx| {
+                                        this.current_mut().external_audio_path =
+                                            path.to_string_lossy().into_owned();
+                                        cx.notify();
+                                    });
+                                },
+                            )),
+                        )
+                        .when(has_ext_audio, |row| {
+                            row.child(
+                                ui_button::button("trial-clear-ext-audio")
+                                    .ghost()
+                                    .label(self.text("移除", "Clear"))
+                                    .disabled(self.busy())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.current_mut().external_audio_path.clear();
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .caption()
+                                .text_ellipsis()
+                                .text_color(if has_ext_audio {
+                                    cx.theme().foreground
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .child(ext_audio_name),
+                        ),
+                );
+            if let Some((prog, alpha, measure)) =
+                motion::collapse_progress("trial-ext-audio-collapse", has_ext_audio, window, cx)
+            {
+                let vol_choices = [(-12i32, "-12dB"), (-6, "-6dB"), (0, "0dB"), (6, "+6dB")];
+                let vol_int = s.external_audio_volume_db.round() as i32;
+                let vol_match = (s.external_audio_volume_db - vol_int as f32)
+                    .abs()
+                    .lt(&0.05)
+                    .then(|| vol_choices.iter().position(|(v, _)| *v == vol_int))
+                    .flatten();
+                let ext_controls = div()
+                    .flex()
+                    .flex_col()
+                    .gap(Space::CONTROL)
+                    .child(self.draggable_segments(
+                        ("trial-ext-audio-mode", 2),
+                        vec![
+                            (
+                                core::ExternalAudioMode::Replace,
+                                ui_button::button("ext-aud-0")
+                                    .label(self.text("替换原音轨", "Replace audio")),
+                            ),
+                            (
+                                core::ExternalAudioMode::Mix,
+                                ui_button::button("ext-aud-1")
+                                    .label(self.text("与原声混音", "Mix with original")),
+                            ),
+                        ],
+                        s.external_audio_mode,
+                        window,
+                        cx,
+                        |this, mode, _, cx| {
+                            this.current_mut().external_audio_mode = mode;
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.kv_combo_number(
+                        self.text("音轨音量", "Gain"),
+                        "trial-ext-audio-vol",
+                        self.text("外挂音轨音量 (dB)", "External audio volume (dB)"),
+                        vol_choices.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                        vol_match,
+                        EXT_AUDIO_VOL,
+                        "dB",
+                        window,
+                        cx,
+                        move |this, idx, _, _| {
+                            if let Some((v, _)) = vol_choices.get(idx) {
+                                this.current_mut().external_audio_volume_db = *v as f32;
+                            }
+                        },
+                    ))
+                    .child(checkbox(
+                        "trial-ext-audio-loop",
+                        self.text(
+                            "音轨较短时自动循环铺满视频",
+                            "Loop audio to match video duration",
+                        ),
+                        s.external_audio_loop,
+                        self.busy(),
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.current_mut().external_audio_loop = *checked;
+                            cx.notify();
+                        }),
+                        window,
+                        cx,
+                    ));
+                ext_audio_card = ext_audio_card.child(motion::wrap_collapse(
+                    has_ext_audio,
+                    prog,
+                    alpha,
+                    &measure,
+                    px(8.),
+                    ext_controls,
+                ));
+            }
+            sec = sec.child(ext_audio_card);
         }
         if !audio_only
             && matches!(
@@ -2796,21 +3526,19 @@ impl TrialWorkspace {
             };
             let font_sizes = [
                 (0u32, self.text("自动", "Auto")),
-                (18, "18"),
-                (22, "22"),
-                (28, "28"),
-                (36, "36"),
+                (18, "18px"),
+                (22, "22px"),
+                (28, "28px"),
+                (36, "36px"),
             ];
-            let snapped_fs = font_sizes
-                .iter()
-                .min_by_key(|(v, _)| v.abs_diff(s.subtitle_font_size))
-                .map_or(0, |(v, _)| *v);
+            let margin_vs = [
+                (0u32, self.text("自动", "Auto")),
+                (16, "16px"),
+                (28, "28px"),
+                (48, "48px"),
+            ];
             let sub_idx = subs.iter().position(|(v, _)| *v == active_sub).unwrap_or(0);
             let sub_values: Vec<_> = subs.iter().map(|(v, _)| *v).collect();
-            let fs_idx = font_sizes
-                .iter()
-                .position(|(v, _)| *v == snapped_fs)
-                .unwrap_or(0);
             let _ = subs_cols;
             sec = sec
                 .child(
@@ -2858,6 +3586,7 @@ impl TrialWorkspace {
                                 let cur = this.current_mut();
                                 cur.subtitle_burn_in.clear();
                                 cur.subtitle_font_size = 0;
+                                cur.subtitle_margin_v = 0;
                             },
                             cx,
                         )
@@ -2892,10 +3621,12 @@ impl TrialWorkspace {
                                             .ghost()
                                             .label(self.text("移除", "Clear"))
                                             .disabled(self.busy())
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 let cur = this.current_mut();
                                                 cur.subtitle_burn_in.clear();
                                                 cur.subtitle_font_size = 0;
+                                                cur.subtitle_margin_v = 0;
+                                                this.load_editor(window, cx);
                                                 cx.notify();
                                             })),
                                     )
@@ -2917,35 +3648,168 @@ impl TrialWorkspace {
                     if let Some((progress, alpha, measure)) =
                         motion::collapse_progress("trial-sub-fs-collapse", has_ext_sub, window, cx)
                     {
-                        let sub_fs_block = self.kv_row(
-                            self.text("烧录字号", "Font size"),
-                            self.dropdown(
+                        let sub_controls = div()
+                            .flex()
+                            .flex_col()
+                            .gap(Space::CONTROL)
+                            .child(self.kv_combo_number(
+                                self.text("烧录字号", "Font size"),
                                 "trial-sub-font-size",
-                                self.text("烧录字号 (px)", "Subtitle font size"),
+                                self.text("烧录字号 (px)", "Subtitle font size (px)"),
                                 font_sizes.iter().map(|(_, l)| (*l).to_owned()).collect(),
-                                fs_idx,
-                                self.busy(),
+                                font_sizes
+                                    .iter()
+                                    .position(|(v, _)| *v == s.subtitle_font_size),
+                                SUB_FONT_SIZE,
+                                "px",
                                 window,
                                 cx,
-                                move |this, idx, _, cx| {
+                                move |this, idx, _, _| {
                                     if let Some((v, _)) = font_sizes.get(idx) {
                                         this.current_mut().subtitle_font_size = *v;
-                                        cx.notify();
                                     }
                                 },
-                            ),
-                            cx,
-                        );
+                            ))
+                            .child(self.kv_combo_number(
+                                self.text("底部边距", "Bottom pad"),
+                                "trial-sub-margin-v",
+                                self.text("字幕底部边距 (px)", "Subtitle bottom margin (px)"),
+                                margin_vs.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                margin_vs
+                                    .iter()
+                                    .position(|(v, _)| *v == s.subtitle_margin_v),
+                                SUB_MARGIN_V,
+                                "px",
+                                window,
+                                cx,
+                                move |this, idx, _, _| {
+                                    if let Some((v, _)) = margin_vs.get(idx) {
+                                        this.current_mut().subtitle_margin_v = *v;
+                                    }
+                                },
+                            ));
                         burn_card = burn_card.child(motion::wrap_collapse(
                             has_ext_sub,
                             progress,
                             alpha,
                             &measure,
                             px(8.),
-                            sub_fs_block,
+                            sub_controls,
                         ));
                     }
                     burn_card
+                })
+                .child({
+                    let has_embed = !s.subtitle_embed_path.trim().is_empty();
+                    let embed_name = if has_embed {
+                        std::path::Path::new(&s.subtitle_embed_path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| s.subtitle_embed_path.clone())
+                    } else {
+                        self.text(
+                            "未选择软封装字幕 (.srt / .ass / .vtt)",
+                            "No soft subtitle file selected",
+                        )
+                        .to_owned()
+                    };
+                    let mut embed_card = self
+                        .param_card_resettable(
+                            self.text("外挂软字幕封装 (MKV)", "Soft subtitle embed (MKV)"),
+                            has_embed,
+                            "trial-reset-embed-sub",
+                            |this, _, _| {
+                                this.current_mut().subtitle_embed_path.clear();
+                            },
+                            cx,
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(Space::TIGHT)
+                                .child(
+                                    ui_button::compact_action(
+                                        "trial-pick-embed-subtitle",
+                                        Treatment::Secondary,
+                                        cx,
+                                    )
+                                    .h(px(28.))
+                                    .caption()
+                                    .label(self.text("选择软字幕", "Choose soft sub"))
+                                    .disabled(self.busy())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_aux_file(window, cx, |this, path, _, cx| {
+                                            let cur = this.current_mut();
+                                            cur.subtitle_embed_path =
+                                                path.to_string_lossy().into_owned();
+                                            cx.notify();
+                                        });
+                                    })),
+                                )
+                                .when(has_embed, |row| {
+                                    row.child(
+                                        ui_button::button("trial-clear-embed-subtitle")
+                                            .ghost()
+                                            .label(self.text("移除", "Clear"))
+                                            .disabled(self.busy())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.current_mut().subtitle_embed_path.clear();
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .caption()
+                                        .text_ellipsis()
+                                        .text_color(if has_embed {
+                                            cx.theme().foreground
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(embed_name),
+                                ),
+                        );
+                    if s.format != Format::Mkv {
+                        embed_card = embed_card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div().flex_1().min_w_0().child(self.inline_preflight_hint(
+                                        has_embed,
+                                        self.text(
+                                            "软封装外挂字幕需要 MKV 容器（MP4 请用上方硬烧录）",
+                                            "Soft subtitle embedding requires MKV (use hardsub for MP4)",
+                                        ),
+                                        cx,
+                                    )),
+                                )
+                                .child(
+                                    ui_button::compact_action(
+                                        "trial-switch-mkv-for-sub",
+                                        Treatment::Secondary,
+                                        cx,
+                                    )
+                                    .h(px(24.))
+                                    .px(px(7.))
+                                    .caption()
+                                    .label(self.text("切到 MKV", "Use MKV"))
+                                    .disabled(self.busy())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.change_format(Format::Mkv, window, cx);
+                                        this.apply_editor(cx);
+                                        cx.notify();
+                                    })),
+                                ),
+                        );
+                    }
+                    embed_card
                 });
         }
         sec
@@ -3707,6 +4571,116 @@ impl TrialWorkspace {
                             })),
                     ),
             )
+            .child({
+                let q = self.param_search.read(cx).value().to_string();
+                let matches = self.param_search_matches(&q);
+                let has_q = !q.trim().is_empty();
+                let mut search_wrap =
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(input_field(
+                            &self.param_search,
+                            "trial-param-search",
+                            Input::new(&self.param_search)
+                                .id("trial-param-search")
+                                .accessibility_id("trial.param-search")
+                                .cleanable(true)
+                                .prefix(
+                                    Icon::new(IconName::Search)
+                                        .size(px(13.))
+                                        .text_color(cx.theme().muted_foreground),
+                                ),
+                            true,
+                            window,
+                            cx,
+                        ));
+                if has_q {
+                    let mut list = div()
+                        .w_full()
+                        .p(px(4.))
+                        .rounded(Radius::CONTROL)
+                        .bg(Surface::Sheet.background(cx))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.));
+                    if matches.is_empty() {
+                        list = list.child(
+                            div()
+                                .px(px(6.))
+                                .py(px(4.))
+                                .caption()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(self.text(
+                                    "当前模式无匹配参数",
+                                    "No matching parameter in this mode",
+                                )),
+                        );
+                    } else {
+                        for (mi, entry) in matches.into_iter().enumerate() {
+                            let label = if self.english {
+                                entry.label_en
+                            } else {
+                                entry.label_zh
+                            };
+                            let tab_tag = match entry.tab {
+                                ParamTab::General => self.text("常用", "Main"),
+                                ParamTab::Picture => self.text("画面", "Pic"),
+                                ParamTab::Filters => self.text("滤镜", "Flt"),
+                                ParamTab::Video => self.text("编码", "Vid"),
+                                ParamTab::Audio => self.text("音字", "Aud"),
+                            };
+                            list = list.child(
+                                ui_button::button(("trial-param-hit", mi))
+                                    .ghost()
+                                    .w_full()
+                                    .h(px(26.))
+                                    .px(px(7.))
+                                    .rounded(px(5.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.jump_to_param_search_entry(entry, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .caption()
+                                                    .text_color(cx.theme().foreground)
+                                                    .truncate()
+                                                    .child(label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(scaled_px(10.))
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(cx.theme().primary.opacity(if dark {
+                                                        0.18
+                                                    } else {
+                                                        0.10
+                                                    }))
+                                                    .text_color(primary_fg)
+                                                    .flex_none()
+                                                    .child(tab_tag),
+                                            ),
+                                    ),
+                            );
+                        }
+                    }
+                    search_wrap = search_wrap.child(list);
+                }
+                search_wrap
+            })
             .when(show_media_tabs, |el| {
                 let items = vec![
                     (
@@ -3905,30 +4879,37 @@ impl TrialWorkspace {
                             (2, self.text("高清 64–256", "HD 64–256"), vec![64, 128, 256]),
                         ]
                     };
-                    let active_size_idx = size_presets
-                        .iter()
-                        .position(|(_, _, list)| s.icon.sizes == *list)
-                        .unwrap_or(0);
+                    let matched_size_idx = if s.icon.sizes.is_empty() {
+                        Some(0)
+                    } else {
+                        size_presets
+                            .iter()
+                            .position(|(_, _, list)| s.icon.sizes == *list)
+                    };
                     let size_choices: Vec<Vec<u32>> =
                         size_presets.iter().map(|(_, _, l)| l.clone()).collect();
                     icon_card = icon_card
                         .child(
                             self.kv_row(
                                 self.text("尺寸档位", "Icon sizes"),
-                                self.dropdown(
+                                self.dropdown_inner(
                                     "trial-icon-sizes",
                                     self.text("内含分辨率档位", "Included icon sizes"),
                                     size_presets
                                         .iter()
                                         .map(|(_, label, _)| (*label).to_owned())
                                         .collect(),
-                                    active_size_idx,
+                                    matched_size_idx
+                                        .is_none()
+                                        .then(|| self.text("自定义列表", "Custom list").to_owned()),
+                                    matched_size_idx.unwrap_or(0),
                                     self.busy(),
                                     window,
                                     cx,
-                                    move |this, idx, _, cx| {
+                                    move |this, idx, window, cx| {
                                         if let Some(list) = size_choices.get(idx) {
                                             this.current_mut().icon.sizes = list.clone();
+                                            this.load_editor(window, cx);
                                             cx.notify();
                                         }
                                     },
@@ -3936,6 +4917,15 @@ impl TrialWorkspace {
                                 cx,
                             ),
                         )
+                        .child(self.compact_field(
+                            ICON_SIZES,
+                            self.text(
+                                "自定义尺寸列表 (逗号分隔，如 16,32,48,128,256)",
+                                "Custom sizes (comma-separated, e.g. 16,32,48,256)",
+                            ),
+                            window,
+                            cx,
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -4000,51 +4990,43 @@ impl TrialWorkspace {
                         .flex_col()
                         .gap(Space::CONTROL)
                         .child(
-                            self.kv_row(
+                            self.kv_combo_number(
                                 self.text("圆角样式", "Radius"),
-                                self.dropdown(
-                                    "trial-icon-radius",
-                                    self.text("圆角 / 苹果风超椭圆", "Corner radius"),
-                                    icon_radii.iter().map(|(_, l)| (*l).to_owned()).collect(),
-                                    icon_radii
-                                        .iter()
-                                        .position(|(r, _)| *r == s.icon.corner_radius_percent)
-                                        .unwrap_or(0),
-                                    self.busy(),
-                                    window,
-                                    cx,
-                                    move |this, idx, _, cx| {
-                                        if let Some((r, _)) = icon_radii.get(idx) {
-                                            this.current_mut().icon.corner_radius_percent = *r;
-                                            cx.notify();
-                                        }
-                                    },
-                                ),
+                                "trial-icon-radius",
+                                self.text("圆角 / 苹果风超椭圆", "Corner radius (%)"),
+                                icon_radii.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                icon_radii
+                                    .iter()
+                                    .position(|(r, _)| *r == s.icon.corner_radius_percent),
+                                ICON_RADIUS,
+                                "%",
+                                window,
                                 cx,
+                                move |this, idx, _, _| {
+                                    if let Some((r, _)) = icon_radii.get(idx) {
+                                        this.current_mut().icon.corner_radius_percent = *r;
+                                    }
+                                },
                             ),
                         )
                         .child(
-                            self.kv_row(
+                            self.kv_combo_number(
                                 self.text("内边距留白", "Padding"),
-                                self.dropdown(
-                                    "trial-icon-padding",
-                                    self.text("内边距留白", "Inner padding"),
-                                    icon_pads.iter().map(|(_, l)| (*l).to_owned()).collect(),
-                                    icon_pads
-                                        .iter()
-                                        .position(|(p, _)| *p == s.icon.padding_percent)
-                                        .unwrap_or(0),
-                                    self.busy(),
-                                    window,
-                                    cx,
-                                    move |this, idx, _, cx| {
-                                        if let Some((p, _)) = icon_pads.get(idx) {
-                                            this.current_mut().icon.padding_percent = *p;
-                                            cx.notify();
-                                        }
-                                    },
-                                ),
+                                "trial-icon-padding",
+                                self.text("内边距留白 (%)", "Inner padding (%)"),
+                                icon_pads.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                                icon_pads
+                                    .iter()
+                                    .position(|(p, _)| *p == s.icon.padding_percent),
+                                ICON_PADDING,
+                                "%",
+                                window,
                                 cx,
+                                move |this, idx, _, _| {
+                                    if let Some((p, _)) = icon_pads.get(idx) {
+                                        this.current_mut().icon.padding_percent = *p;
+                                    }
+                                },
                             ),
                         );
                     panel = panel.child(icon_card).child(self.collapsible_param_card(
@@ -4509,10 +5491,6 @@ impl TrialWorkspace {
                         (core::libff::PotAlignMode::Floor, self.text("向下", "Floor")),
                     ];
                     let dilate_choices = [(0u8, "0"), (2, "2px"), (4, "4px"), (8, "8px")];
-                    let snapped_dilate = dilate_choices
-                        .iter()
-                        .min_by_key(|(v, _)| v.abs_diff(tex.alpha_dilation_px))
-                        .map_or(0, |(v, _)| *v);
                     let tex_body = div()
                         .flex()
                         .flex_col()
@@ -4604,30 +5582,29 @@ impl TrialWorkspace {
                                 ),
                         )
                         .child(
-                            self.kv_row(
+                            self.kv_combo_number(
                                 self.text("Alpha 扩色", "Edge dilate"),
-                                self.dropdown(
-                                    "trial-tex-dilate",
-                                    self.text("防黑边 Alpha 边缘扩色", "Alpha edge dilation"),
-                                    dilate_choices
-                                        .iter()
-                                        .map(|(_, l)| (*l).to_owned())
-                                        .collect(),
-                                    dilate_choices
-                                        .iter()
-                                        .position(|(v, _)| *v == snapped_dilate)
-                                        .unwrap_or(0),
-                                    self.busy(),
-                                    window,
-                                    cx,
-                                    move |this, idx, _, cx| {
-                                        if let Some((px_v, _)) = dilate_choices.get(idx) {
-                                            this.current_mut().texture.alpha_dilation_px = *px_v;
-                                            cx.notify();
-                                        }
-                                    },
+                                "trial-tex-dilate",
+                                self.text(
+                                    "防黑边 Alpha 边缘扩色 (0–16 px)",
+                                    "Alpha edge dilation (0–16 px)",
                                 ),
+                                dilate_choices
+                                    .iter()
+                                    .map(|(_, l)| (*l).to_owned())
+                                    .collect(),
+                                dilate_choices
+                                    .iter()
+                                    .position(|(v, _)| *v == tex.alpha_dilation_px),
+                                ALPHA_DILATE,
+                                "px",
+                                window,
                                 cx,
+                                move |this, idx, _, _| {
+                                    if let Some((px_v, _)) = dilate_choices.get(idx) {
+                                        this.current_mut().texture.alpha_dilation_px = *px_v;
+                                    }
+                                },
                             ),
                         )
                         .when(is_gpu_fmt, |col| {
@@ -4889,6 +5866,8 @@ impl TrialWorkspace {
                                         s.max_width = 0;
                                         s.fps = 0;
                                         s.crop = core::Crop::default();
+                                        s.auto_crop = false;
+                                        s.aspect_ratio = core::AspectRatio::Original;
                                         s.rotation = core::Rotation::None;
                                         s.flip_h = false;
                                         s.flip_v = false;
@@ -4900,11 +5879,20 @@ impl TrialWorkspace {
                                         s.brightness = 0.;
                                         s.contrast = 1.;
                                         s.saturation = 1.;
+                                        s.blur_region = None;
+                                        s.video_fade_in = 0.;
+                                        s.video_fade_out = 0.;
                                         s.subtitle_burn_in.clear();
                                         if s.subtitles == core::Subtitles::BurnFirst {
                                             s.subtitles = core::Subtitles::None;
                                         }
                                         s.watermark_path.clear();
+                                        s.text_watermark.clear();
+                                        s.alpha_split = core::libff::AlphaSplitMode::None;
+                                        s.vfr_to_cfr = false;
+                                        s.hdr_tonemap = core::libff::HdrToneMap::Off;
+                                        s.builtin_look = core::libff::BuiltinLook::None;
+                                        s.lut_path.clear();
                                         s.speed = 1.0;
                                         s.two_pass = false;
                                     }
@@ -4942,7 +5930,28 @@ impl TrialWorkspace {
                                 ),
                         );
                     }
-                    enc_body = enc_body.child(opts_row);
+                    enc_body = enc_body
+                        .child(opts_row)
+                        .when(s.stream_copy, |el| {
+                            el.child(self.inline_preflight_hint(
+                                false,
+                                self.text(
+                                    "已启用流复制：缩放、裁切、滤镜、倍速等画面重编码项已自动跳过",
+                                    "Stream copy active: scaling, filters, crop & speed are bypassed",
+                                ),
+                                cx,
+                            ))
+                        })
+                        .when(!s.stream_copy && s.format == Format::Webm, |el| {
+                            el.child(self.inline_preflight_hint(
+                                false,
+                                self.text(
+                                    "WebM 容器自动使用 VP9 编码与 Opus/Vorbis 音轨",
+                                    "WebM automatically uses VP9 video & Opus/Vorbis audio",
+                                ),
+                                cx,
+                            ))
+                        });
                     let codec_name = match s.codec {
                         ffcraft_core::VideoCodec::H264 => "H.264",
                         ffcraft_core::VideoCodec::H265 => "H.265",
@@ -5215,13 +6224,59 @@ impl TrialWorkspace {
                                                     .px(px(6.))
                                                     .caption()
                                                     .label(self.text("清除", "Clear"))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                    .on_click(cx.listener(|this, _, window, cx| {
                                                         this.current_mut().lut_path.clear();
+                                                        this.current_mut().lut_intensity = 1.0;
+                                                        this.load_editor(window, cx);
                                                         cx.notify();
                                                     })),
                                             )
                                         }),
                                 ),
+                        )
+                        .children(
+                            motion::collapse_progress(
+                                "trial-lut-intensity-collapse",
+                                has_lut,
+                                window,
+                                cx,
+                            )
+                            .map(|(prog, alpha, measure)| {
+                                let lut_presets = [
+                                    (25u32, "25%"),
+                                    (50, "50%"),
+                                    (75, "75%"),
+                                    (100, "100%"),
+                                ];
+                                let cur_lut_pct = (s.lut_intensity * 100.0).round() as u32;
+                                motion::wrap_collapse(
+                                    has_lut,
+                                    prog,
+                                    alpha,
+                                    &measure,
+                                    px(8.),
+                                    self.kv_combo_number(
+                                        self.text("LUT 强度", "LUT mix"),
+                                        "trial-lut-intensity",
+                                        self.text("3D LUT 混合强度 (%)", "3D LUT intensity (%)"),
+                                        lut_presets
+                                            .iter()
+                                            .map(|(_, l)| (*l).to_owned())
+                                            .collect(),
+                                        lut_presets.iter().position(|(v, _)| *v == cur_lut_pct),
+                                        LUT_INTENSITY,
+                                        "%",
+                                        window,
+                                        cx,
+                                        move |this, idx, _, _| {
+                                            if let Some((v, _)) = lut_presets.get(idx) {
+                                                this.current_mut().lut_intensity =
+                                                    *v as f32 / 100.0;
+                                            }
+                                        },
+                                    ),
+                                )
+                            }),
                         )
                         .child(
                             ui_button::compact_switch(
@@ -5285,33 +6340,68 @@ impl TrialWorkspace {
                             (200, "2×"),
                         ];
                         let cur_speed = (s.speed * 100.0).round() as u16;
-                        let snapped_speed = speeds
-                            .iter()
-                            .min_by_key(|(v, _)| v.abs_diff(cur_speed))
-                            .map_or(100, |(v, _)| *v);
-                        let speed_idx = speeds
-                            .iter()
-                            .position(|(v, _)| *v == snapped_speed)
-                            .unwrap_or(2);
-                        trim_body = trim_body.child(self.kv_row(
+                        let speed_match = ((s.speed * 100.0) - f64::from(cur_speed))
+                            .abs()
+                            .lt(&0.5)
+                            .then(|| speeds.iter().position(|(v, _)| *v == cur_speed))
+                            .flatten();
+                        trim_body = trim_body.child(self.kv_combo_number(
                             self.text("播放倍速", "Speed"),
-                            self.dropdown(
-                                "trial-playback-speed",
-                                self.text("播放倍速 (音画同步)", "Playback speed (A/V sync)"),
-                                speeds.iter().map(|(_, l)| (*l).to_owned()).collect(),
-                                speed_idx,
-                                self.busy(),
-                                window,
-                                cx,
-                                move |this, idx, _, cx| {
-                                    if let Some((v, _)) = speeds.get(idx) {
-                                        this.current_mut().speed = f64::from(*v) / 100.0;
-                                        cx.notify();
-                                    }
-                                },
-                            ),
+                            "trial-playback-speed",
+                            self.text("播放倍速 (0.25–4.0×)", "Playback speed (0.25–4.0×)"),
+                            speeds.iter().map(|(_, l)| (*l).to_owned()).collect(),
+                            speed_match,
+                            SPEED,
+                            "×",
+                            window,
                             cx,
+                            move |this, idx, _, _| {
+                                if let Some((v, _)) = speeds.get(idx) {
+                                    this.current_mut().speed = f64::from(*v) / 100.0;
+                                }
+                            },
                         ));
+                        if s.audio == Audio::Copy
+                            && (s.speed - 1.0).abs() > 0.005
+                            && self.mode == Mode::Media
+                            && !s.format.audio_only()
+                            && s.format != Format::Gif
+                        {
+                            trim_body = trim_body.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(div().flex_1().min_w_0().child(
+                                        self.inline_preflight_hint(
+                                            true,
+                                            self.text(
+                                                "倍速不能与「复制音轨」同用，需改为音频转码",
+                                                "Speed change conflicts with Copy Audio; switch to Transcode",
+                                            ),
+                                            cx,
+                                        ),
+                                    ))
+                                    .child(
+                                        ui_button::compact_action(
+                                            "trial-fix-speed-audio-copy",
+                                            Treatment::Secondary,
+                                            cx,
+                                        )
+                                        .h(px(24.))
+                                        .px(px(7.))
+                                        .caption()
+                                        .label(self.text("改转码", "Fix"))
+                                        .disabled(self.busy())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.current_mut().audio = Audio::Transcode;
+                                            this.load_editor(window, cx);
+                                            cx.notify();
+                                        })),
+                                    ),
+                            );
+                        }
                     }
                 }
                 if self.mode == Mode::Media {
@@ -6725,11 +7815,12 @@ impl TrialWorkspace {
         let (status_label, status_track) = self.progress_elements(row, true, window, cx);
         let label_slot = status_label.w_full().h(px(24.)).flex_shrink_0();
         let track_slot = status_track.w_full().h(px(4.)).flex_shrink_0();
-        let output = if let RowState::Finished(Outcome::Completed { output, .. }) = &row.state {
-            Some(output.clone())
-        } else {
-            None
-        };
+        let output =
+            if let RowState::Finished(Outcome::Completed { output, bytes, .. }) = &row.state {
+                Some((output.clone(), *bytes))
+            } else {
+                None
+            };
         let result = match &row.state {
             RowState::Finished(Outcome::Completed { warning, .. }) => warning.clone(),
             RowState::Finished(Outcome::Failed(error)) => Some(error.clone()),
@@ -7081,7 +8172,10 @@ impl TrialWorkspace {
                                         cx,
                                     )),
                             )
-                            .when_some(output, |el, out_path| {
+                            .when_some(output, |el, (out_path, out_bytes)| {
+                                let (delta_text, pct) =
+                                    format_size_delta(row.info.bytes, out_bytes);
+                                let cmp_path = out_path.clone();
                                 el.child(
                                     div()
                                         .opacity(alpha)
@@ -7093,6 +8187,55 @@ impl TrialWorkspace {
                                             clean_display_path(&out_path.to_string_lossy()),
                                             app,
                                         )))
+                                        .when(out_bytes > 0, |r| {
+                                            r.child(
+                                                div()
+                                                    .caption()
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded_full()
+                                                    .bg(if pct < 0 {
+                                                        cx.theme().success.opacity(0.14)
+                                                    } else if pct > 5 {
+                                                        cx.theme().warning.opacity(0.16)
+                                                    } else {
+                                                        cx.theme().muted.opacity(0.6)
+                                                    })
+                                                    .text_color(if pct < 0 {
+                                                        cx.theme().success
+                                                    } else if pct > 5 {
+                                                        cx.theme().warning
+                                                    } else {
+                                                        cx.theme().muted_foreground
+                                                    })
+                                                    .flex_none()
+                                                    .child(delta_text),
+                                            )
+                                        })
+                                        .when(row.mode != Mode::Pdf, |r| {
+                                            r.child(
+                                                ui_button::compact_action(
+                                                    ("trial-details-compare", id),
+                                                    Treatment::Secondary,
+                                                    cx,
+                                                )
+                                                .h(px(24.))
+                                                .px(px(7.))
+                                                .caption()
+                                                .label(self.text("对比回放", "Compare"))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.open_compare_in_theater(
+                                                            id,
+                                                            cmp_path.clone(),
+                                                            out_bytes,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                        })
                                         .child(self.reveal_button(
                                             "trial.details.reveal-output",
                                             id,
@@ -8735,7 +9878,72 @@ impl TrialWorkspace {
                 window,
                 cx,
             );
-            if let RowState::Finished(Outcome::Completed { output, .. }) = &row.state {
+            if let RowState::Finished(Outcome::Completed { output, bytes, .. }) = &row.state {
+                let (delta_text, pct) = format_size_delta(row.info.bytes, *bytes);
+                let cmp_path = output.clone();
+                let cmp_bytes = *bytes;
+                if *bytes > 0 {
+                    badges = badges.child(
+                        div()
+                            .ml(px(4.))
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(if pct < 0 {
+                                cx.theme().success.opacity(0.14)
+                            } else if pct > 5 {
+                                cx.theme().warning.opacity(0.16)
+                            } else {
+                                cx.theme().muted.opacity(0.6)
+                            })
+                            .text_size(scaled_px(10.5))
+                            .line_height(scaled_px(14.))
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(if pct < 0 {
+                                cx.theme().success
+                            } else if pct > 5 {
+                                cx.theme().warning
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .truncate()
+                            .child(delta_text),
+                    );
+                }
+                if row.mode != Mode::Pdf {
+                    badges = badges.child(
+                        div()
+                            .ml(px(4. + (1. - reveal) * 8.))
+                            .opacity(reveal)
+                            .flex_none()
+                            .child(
+                                ui_button::button(("trial-compare-output", id))
+                                    .ghost()
+                                    .h(px(20.))
+                                    .px(px(6.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(cx.theme().primary.opacity(0.40))
+                                    .text_size(scaled_px(10.5))
+                                    .text_color(cx.theme().primary)
+                                    .label(self.text("对比", "Compare"))
+                                    .tooltip(self.text(
+                                        "在内置播放器中对比原片与成品",
+                                        "Compare source vs output in built-in theater",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_compare_in_theater(
+                                            id,
+                                            cmp_path.clone(),
+                                            cmp_bytes,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    );
+                }
                 badges = badges.child(
                     div()
                         .ml(px(4. + (1. - reveal) * 10.))
@@ -8744,6 +9952,7 @@ impl TrialWorkspace {
                         .border_color(cx.theme().success.opacity(0.42))
                         .bg(cx.theme().background.opacity(0.58))
                         .opacity(reveal)
+                        .flex_none()
                         .child(self.reveal_button(
                             "trial.reveal-output",
                             id,
@@ -8847,6 +10056,13 @@ impl TrialWorkspace {
             .blend(cx.theme().danger.opacity(0.06 * danger_fill))
             .blend(cx.theme().muted.opacity(0.08 * cancelled_fill));
         let selected = self.selected == Some(id);
+        let multi_sel = self.multi_selected.len() > 1 && self.multi_selected.contains(&id);
+        let mode_row_count = self.rows.iter().filter(|r| r.mode == self.mode).count();
+        let drag_title = row
+            .input
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| row.input.display().to_string());
         let now = cx.background_executor().now();
         let landing_echo = self
             .details_landing_echo
@@ -8862,6 +10078,8 @@ impl TrialWorkspace {
             });
         let card_background = if selected {
             card_background.blend(cx.theme().primary.opacity(if dark { 0.16 } else { 0.09 }))
+        } else if multi_sel {
+            card_background.blend(cx.theme().primary.opacity(if dark { 0.11 } else { 0.06 }))
         } else if dark {
             card_background.opacity(0.74)
         } else {
@@ -8908,8 +10126,10 @@ impl TrialWorkspace {
             .filter(|d| d.id == id && !cx.reduce_motion())
             .map(|d| d.progress(now))
             .unwrap_or(0.0);
+        let row_grp_id: gpui_kit::SharedString = format!("trial-qrow-grp-{id}").into();
         let card = div()
             .relative()
+            .group(row_grp_id.clone())
             .track_focus(origin_focus)
             .id(("trial-row-card", id))
             .h(px(112.))
@@ -8933,8 +10153,32 @@ impl TrialWorkspace {
                 cx.theme().primary.opacity(0.45 * drawer_pulled)
             } else if selected {
                 cx.theme().primary.opacity(if dark { 0.52 } else { 0.44 })
+            } else if multi_sel {
+                cx.theme().primary.opacity(if dark { 0.38 } else { 0.32 })
             } else {
                 cx.theme().border.opacity(if dark { 0.52 } else { 0.62 })
+            })
+            .when(!self.busy() && mode_row_count > 1, |el| {
+                let primary_drop = cx.theme().primary;
+                el.on_drag(
+                    QueueRowDrag {
+                        row_id: id,
+                        title: drag_title,
+                    },
+                    |drag, _, _, cx| {
+                        cx.new(|_| QueueRowDragPreview {
+                            title: drag.title.clone(),
+                        })
+                    },
+                )
+                .drag_over::<QueueRowDrag>(move |style, _, _, _| {
+                    style
+                        .border_color(primary_drop)
+                        .bg(primary_drop.opacity(0.14))
+                })
+                .on_drop(cx.listener(move |this, drag: &QueueRowDrag, _, cx| {
+                    this.reorder_row(drag.row_id, id, cx);
+                }))
             })
             .child(measure(&row.geometry.frame))
             .when_some(landing_echo, |el, echo_t| {
@@ -8991,11 +10235,11 @@ impl TrialWorkspace {
             .hover(|style| style.bg(hovered))
             .focus_visible(|style| style.border_1().border_color(ring))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.editing_name != Some(id) {
-                    this.select(id, window, cx)
-                }
-            }))
+            .on_click(
+                cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                    this.handle_row_click(id, ev.modifiers(), window, cx);
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
@@ -9051,6 +10295,44 @@ impl TrialWorkspace {
                             .flex()
                             .items_center()
                             .gap(px(2.))
+                            .when(!self.busy() && mode_row_count > 1, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(0.))
+                                        .opacity(0.0)
+                                        .group_hover(row_grp_id.clone(), |s| s.opacity(1.0))
+                                        .child(
+                                            ui_button::button(("trial-row-up", id))
+                                                .ghost()
+                                                .size(px(14.))
+                                                .p_0()
+                                                .text_size(scaled_px(9.5))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .label("↑")
+                                                .tooltip(self.text("上移顺序", "Move up"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.move_row_by(id, -1, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            ui_button::button(("trial-row-down", id))
+                                                .ghost()
+                                                .size(px(14.))
+                                                .p_0()
+                                                .text_size(scaled_px(9.5))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .label("↓")
+                                                .tooltip(self.text("下移顺序", "Move down"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.move_row_by(id, 1, cx);
+                                                })),
+                                        ),
+                                )
+                            })
                             .child(self.include_row_button(id, row.included, cx))
                             .child(self.remove_button(id, cx))
                             .into_any_element()
@@ -9434,19 +10716,20 @@ impl TrialWorkspace {
                     ),
             );
 
+        let multi_count = self.multi_selected_ids_in_mode().len();
+        let pdf_merge_hint = self.mode == Mode::Pdf
+            && self.current().pdf.action.combines_multiple_inputs()
+            && count > 1;
         let selection_bar = (count > 0).then(|| {
             let sel_tip = if self.english {
-                format!("{included_count} of {count} files selected for batch processing")
+                format!("{included_count} of {count} files selected · Ctrl/Shift+Click to multi-select, drag to reorder")
             } else {
-                format!("已勾选 {included_count}/{count} 个文件参与批处理")
+                format!("已勾选 {included_count}/{count} 个文件 · 支持 Ctrl/Shift 多选与拖拽排序")
             };
             div()
                 .flex()
-                .flex_wrap()
-                .min_w_0()
-                .items_center()
-                .justify_between()
-                .gap(px(4.))
+                .flex_col()
+                .gap(px(5.))
                 .px(Space::CARD)
                 .pb(Space::CONTROL)
                 .child(
@@ -9455,67 +10738,170 @@ impl TrialWorkspace {
                         .flex_wrap()
                         .min_w_0()
                         .items_center()
+                        .justify_between()
                         .gap(px(4.))
                         .child(
                             div()
-                                .id("trial-selection-count")
-                                .caption()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded_full()
-                                .bg(cx.theme().muted.opacity(0.72))
-                                .text_color(cx.theme().muted_foreground)
-                                .tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(sel_tip.clone())
-                                        .build(window, cx)
-                                })
-                                .child(if self.english {
-                                    format!("{included_count}/{count}")
-                                } else {
-                                    format!("已选 {included_count}/{count}")
+                                .flex()
+                                .flex_wrap()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .id("trial-selection-count")
+                                        .caption()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(cx.theme().muted.opacity(0.72))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                sel_tip.clone(),
+                                            )
+                                            .build(window, cx)
+                                        })
+                                        .child(if self.english {
+                                            format!("{included_count}/{count}")
+                                        } else {
+                                            format!("已选 {included_count}/{count}")
+                                        }),
+                                )
+                                .child(
+                                    ui_button::button("trial-toggle-select-all")
+                                        .ghost()
+                                        .h(px(22.))
+                                        .px(px(6.))
+                                        .caption()
+                                        .label(if all_included {
+                                            self.text("全不选", "None")
+                                        } else {
+                                            self.text("全选", "All")
+                                        })
+                                        .disabled(self.busy() || count == 0)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_select_all(cx)
+                                        })),
+                                )
+                                .when(completed_count > 0, |el| {
+                                    el.child(
+                                        ui_button::button("trial-remove-finished")
+                                            .ghost()
+                                            .h(px(22.))
+                                            .px(px(6.))
+                                            .caption()
+                                            .label(self.text("清完成", "Clear done"))
+                                            .disabled(self.busy())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.remove_finished(window, cx)
+                                            })),
+                                    )
                                 }),
                         )
                         .child(
-                            ui_button::button("trial-toggle-select-all")
-                                .ghost()
+                            ui_button::compact_action("trial-clear", Treatment::SoftDanger, cx)
+                                .accessibility_id("trial.clear")
                                 .h(px(22.))
                                 .px(px(6.))
                                 .caption()
-                                .label(if all_included {
-                                    self.text("全不选", "None")
-                                } else {
-                                    self.text("全选", "All")
-                                })
+                                .icon(ui_button::trash())
+                                .label(self.text("清空", "Clear"))
+                                .tooltip(self.text("清空当前模式列表", "Clear current mode"))
                                 .disabled(self.busy() || count == 0)
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_select_all(cx))),
-                        )
-                        .when(completed_count > 0, |el| {
-                            el.child(
-                                ui_button::button("trial-remove-finished")
-                                    .ghost()
-                                    .h(px(22.))
-                                    .px(px(6.))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.clear(window, cx)),
+                                ),
+                        ),
+                )
+                .when(pdf_merge_hint, |col| {
+                    col.child(
+                        div()
+                            .px(px(7.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .bg(cx.theme().primary.opacity(0.09))
+                            .text_size(scaled_px(10.5))
+                            .text_color(cx.theme().primary)
+                            .child(self.text(
+                                "拖拽队列卡片或点击 ↑/↓ 调整合并顺序",
+                                "Drag cards or click ↑/↓ to set merge order",
+                            )),
+                    )
+                })
+                .when(multi_count > 1, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.))
+                            .px(px(7.))
+                            .py(px(4.))
+                            .rounded(Radius::CONTROL)
+                            .bg(cx.theme().primary.opacity(0.11))
+                            .border_1()
+                            .border_color(cx.theme().primary.opacity(0.30))
+                            .child(
+                                div()
                                     .caption()
-                                    .label(self.text("清完成", "Clear done"))
-                                    .disabled(self.busy())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.remove_finished(window, cx)
-                                    })),
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().primary)
+                                    .child(if self.english {
+                                        format!("{multi_count} selected")
+                                    } else {
+                                        format!("多选 {multi_count} 项")
+                                    }),
                             )
-                        }),
-                )
-                .child(
-                    ui_button::compact_action("trial-clear", Treatment::SoftDanger, cx)
-                        .accessibility_id("trial.clear")
-                        .h(px(22.))
-                        .px(px(6.))
-                        .caption()
-                        .icon(ui_button::trash())
-                        .label(self.text("清空", "Clear"))
-                        .tooltip(self.text("清空当前模式列表", "Clear current mode"))
-                        .disabled(self.busy() || count == 0)
-                        .on_click(cx.listener(|this, _, window, cx| this.clear(window, cx))),
-                )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .child(
+                                        ui_button::button("trial-multi-copy-params")
+                                            .ghost()
+                                            .h(px(21.))
+                                            .px(px(6.))
+                                            .caption()
+                                            .label(self.text("复制参数", "Copy params"))
+                                            .tooltip(self.text(
+                                                "将当前右侧参数批量复制到选中项",
+                                                "Copy current Inspector settings to selected rows",
+                                            ))
+                                            .disabled(self.busy())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.apply_settings_to_multi_selected(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        ui_button::button("trial-multi-delete")
+                                            .ghost()
+                                            .h(px(21.))
+                                            .px(px(6.))
+                                            .caption()
+                                            .text_color(cx.theme().danger)
+                                            .label(self.text("批量删", "Delete"))
+                                            .disabled(self.busy())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.remove_multi_selected(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        ui_button::button("trial-multi-clear")
+                                            .ghost()
+                                            .h(px(21.))
+                                            .px(px(5.))
+                                            .caption()
+                                            .label("×")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_multi_selection(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                })
         });
         let filter_bar = (count > 0).then(|| {
             div()
@@ -12156,6 +13542,7 @@ impl Render for TrialWorkspace {
             .on_drop(cx.listener(Self::accept_drop))
             .on_action(cx.listener(Self::start))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::focus_param_search))
             .on_action(|_: &NextFocus, window, cx| window.focus_next(cx))
             .on_action(|_: &PreviousFocus, window, cx| window.focus_prev(cx))
             .flex()

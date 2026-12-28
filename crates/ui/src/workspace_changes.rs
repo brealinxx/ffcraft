@@ -922,10 +922,15 @@ impl TrialWorkspace {
                     });
                 }
                 if !s.lut_path.trim().is_empty() {
+                    let pct = (s.lut_intensity * 100.0).round() as u32;
                     out.push(ModifiedParam {
                         key: "lut_path",
-                        tab: ParamTab::Picture,
-                        label: "3D LUT".into(),
+                        tab: ParamTab::General,
+                        label: if pct < 100 {
+                            format!("3D LUT {pct}%")
+                        } else {
+                            "3D LUT".into()
+                        },
                     });
                 }
             }
@@ -954,6 +959,24 @@ impl TrialWorkspace {
                         } else {
                             format!("HPF {}Hz", s.audio_highpass_hz)
                         },
+                    });
+                }
+                if !s.external_audio_path.trim().is_empty() {
+                    out.push(ModifiedParam {
+                        key: "external_audio",
+                        tab: ParamTab::Audio,
+                        label: if zh {
+                            match s.external_audio_mode {
+                                core::ExternalAudioMode::Replace => "替换音轨",
+                                core::ExternalAudioMode::Mix => "混入音轨",
+                            }
+                        } else {
+                            match s.external_audio_mode {
+                                core::ExternalAudioMode::Replace => "Replace audio",
+                                core::ExternalAudioMode::Mix => "Mix audio",
+                            }
+                        }
+                        .into(),
                     });
                 }
                 if !s.preserve_cover_art {
@@ -1072,7 +1095,16 @@ impl TrialWorkspace {
             "alpha_split" => cur.alpha_split = core::libff::AlphaSplitMode::None,
             "hdr_tonemap" => cur.hdr_tonemap = core::libff::HdrToneMap::Off,
             "builtin_look" => cur.builtin_look = core::libff::BuiltinLook::None,
-            "lut_path" => cur.lut_path.clear(),
+            "lut_path" => {
+                cur.lut_path.clear();
+                cur.lut_intensity = 1.0;
+            }
+            "external_audio" => {
+                cur.external_audio_path.clear();
+                cur.external_audio_mode = core::ExternalAudioMode::Replace;
+                cur.external_audio_volume_db = 0.;
+                cur.external_audio_loop = true;
+            }
             "audio_bit_depth" => cur.audio_bit_depth = core::libff::AudioBitDepth::Auto,
             "audio_highpass" => cur.audio_highpass_hz = 0,
             "preserve_cover_art" => cur.preserve_cover_art = true,
@@ -1122,15 +1154,31 @@ impl TrialWorkspace {
                 cur.audio_fade_in = 0.;
                 cur.audio_fade_out = 0.;
             }
-            "audio_trim_silence" => cur.audio_trim_silence = false,
+            "audio_trim_silence" => {
+                cur.audio_trim_silence = false;
+                cur.audio_silence_threshold_db = -40.;
+            }
             "subtitles" => cur.subtitles = core::Subtitles::None,
             "subtitle_burn_in" => {
                 cur.subtitle_burn_in.clear();
                 cur.subtitle_font_size = 0;
+                cur.subtitle_margin_v = 0;
             }
             "subtitle_embed" => cur.subtitle_embed_path.clear(),
-            "watermark" => cur.watermark_path.clear(),
-            "text_watermark" => cur.text_watermark.clear(),
+            "watermark" => {
+                cur.watermark_path.clear();
+                cur.watermark_margin_px = 16;
+                cur.watermark_opacity = 0.75;
+                cur.watermark_scale_percent = 15;
+            }
+            "text_watermark" => {
+                cur.text_watermark.clear();
+                cur.text_watermark_position = core::WatermarkPosition::BottomRight;
+                cur.text_watermark_font_size = 36;
+                cur.text_watermark_color = "#FFFFFF".into();
+                cur.text_watermark_opacity = 0.85;
+                cur.text_watermark_margin_px = 24;
+            }
             "blur_region" => cur.blur_region = None,
             "video_fade" => {
                 cur.video_fade_in = 0.;

@@ -850,6 +850,13 @@ pub fn fft_arguments(
     }
     if !settings.lut_path.trim().is_empty() {
         push_flag(&mut args, "--lut", settings.lut_path.trim().to_owned());
+        if (settings.lut_intensity - 1.0).abs() > 0.005 {
+            push_flag(
+                &mut args,
+                "--lut-intensity",
+                format!("{:.2}", settings.lut_intensity),
+            );
+        }
     }
     if !settings.crop.is_empty() {
         push_flag(
@@ -950,6 +957,65 @@ pub fn fft_arguments(
     }
     if settings.audio_trim_silence {
         args.push("--trim-silence".into());
+        if (settings.audio_silence_threshold_db - (-40.0)).abs() > 0.1 {
+            push_flag(
+                &mut args,
+                "--silence-db",
+                format!("{:.1}", settings.audio_silence_threshold_db),
+            );
+        }
+    }
+    if settings.audio_delay_ms != 0 {
+        push_flag(
+            &mut args,
+            "--audio-delay-ms",
+            settings.audio_delay_ms.to_string(),
+        );
+    }
+    if settings.audio_fade_in > 0.01 {
+        push_flag(
+            &mut args,
+            "--audio-fade-in",
+            format!("{:.2}", settings.audio_fade_in),
+        );
+    }
+    if settings.audio_fade_out > 0.01 {
+        push_flag(
+            &mut args,
+            "--audio-fade-out",
+            format!("{:.2}", settings.audio_fade_out),
+        );
+    }
+    if settings.video_fade_in > 0.01 {
+        push_flag(
+            &mut args,
+            "--video-fade-in",
+            format!("{:.2}", settings.video_fade_in),
+        );
+    }
+    if settings.video_fade_out > 0.01 {
+        push_flag(
+            &mut args,
+            "--video-fade-out",
+            format!("{:.2}", settings.video_fade_out),
+        );
+    }
+    if !settings.external_audio_path.trim().is_empty() {
+        push_flag(
+            &mut args,
+            "--external-audio",
+            settings.external_audio_path.trim().to_owned(),
+        );
+        if settings.external_audio_mode == crate::ExternalAudioMode::Mix {
+            push_flag(&mut args, "--external-audio-mode", "mix".into());
+        }
+        if settings.external_audio_volume_db.abs() > 0.05 {
+            push_flag(
+                &mut args,
+                "--external-audio-db",
+                format!("{:.1}", settings.external_audio_volume_db),
+            );
+        }
     }
     if settings.audio_gain_db.abs() > 0.05 {
         push_flag(
@@ -964,6 +1030,20 @@ pub fn fft_arguments(
             "--subtitle",
             settings.subtitle_burn_in.trim().to_owned(),
         );
+        if settings.subtitle_font_size > 0 {
+            push_flag(
+                &mut args,
+                "--subtitle-font-size",
+                settings.subtitle_font_size.to_string(),
+            );
+        }
+        if settings.subtitle_margin_v > 0 {
+            push_flag(
+                &mut args,
+                "--subtitle-margin-v",
+                settings.subtitle_margin_v.to_string(),
+            );
+        }
     }
     if !settings.subtitle_embed_path.trim().is_empty() {
         push_flag(
@@ -978,6 +1058,13 @@ pub fn fft_arguments(
             "--watermark",
             settings.watermark_path.trim().to_owned(),
         );
+        if settings.watermark_margin_px != 16 {
+            push_flag(
+                &mut args,
+                "--watermark-margin",
+                settings.watermark_margin_px.to_string(),
+            );
+        }
     }
     if !settings.text_watermark.trim().is_empty() {
         push_flag(

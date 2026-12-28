@@ -7,6 +7,24 @@
 use super::*;
 use gpui_kit::component::input::Textarea;
 
+fn ai_group_color(tag: &str, dark: bool) -> gpui_kit::Hsla {
+    let hex = match (tag, dark) {
+        ("emerald", true) => 0x34d399,
+        ("emerald", false) => 0x10b981,
+        ("amber", true) => 0xfbbf24,
+        ("amber", false) => 0xd97706,
+        ("violet", true) => 0xa78bfa,
+        ("violet", false) => 0x7c3aed,
+        ("rose", true) => 0xfb7185,
+        ("rose", false) => 0xe11d48,
+        ("cyan", true) => 0x22d3ee,
+        ("cyan", false) => 0x0891b2,
+        (_, true) => 0x60a5fa,
+        (_, false) => 0x2563eb,
+    };
+    gpui_kit::Hsla::from(gpui_kit::rgb(hex))
+}
+
 impl TrialWorkspace {
     #[inline(never)]
     fn ai_agent_dropdown(
@@ -525,6 +543,8 @@ impl TrialWorkspace {
         let is_running_here =
             self.ai_assistant.running && self.ai_assistant.active_run_session_id == Some(sid);
         let is_renaming = self.ai_assistant.renaming_session_id == Some(sid);
+        let is_moving = self.ai_assistant.moving_session_id == Some(sid);
+        let current_group_id = session.group_id;
         let title = session.display_title(self.english);
         let pinned = session.pinned;
 
@@ -551,7 +571,7 @@ impl TrialWorkspace {
         }
 
         let row_group: gpui_kit::SharedString = format!("ai-sess-grp-{sid}").into();
-        div()
+        let row_line = div()
             .id(("ai-session-wrap", sid))
             .group(row_group.clone())
             .w_full()
@@ -622,7 +642,7 @@ impl TrialWorkspace {
                     .items_center()
                     .gap(px(1.))
                     .flex_shrink_0()
-                    .opacity(if is_active { 1.0 } else { 0.0 })
+                    .opacity(if is_active || is_moving { 1.0 } else { 0.0 })
                     .group_hover(row_group, |s| s.opacity(1.0))
                     .child(
                         ui_button::button(("ai-sess-pin", sid))
@@ -641,6 +661,20 @@ impl TrialWorkspace {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.toggle_pin_ai_session(sid, cx);
+                            })),
+                    )
+                    .child(
+                        ui_button::button(("ai-sess-move", sid))
+                            .ghost()
+                            .size(px(20.))
+                            .px(px(0.))
+                            .rounded(px(5.))
+                            .icon(Icon::new(IconName::FolderOpen).size(px(11.)))
+                            .text_color(if is_moving { cx.theme().primary } else { muted })
+                            .tooltip(self.text("移动到组 ▸", "Move to group ▸"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_ai_move_session_menu(sid, cx);
                             })),
                     )
                     .child(
@@ -674,6 +708,332 @@ impl TrialWorkspace {
                                 })),
                         )
                     }),
+            );
+
+        if !is_moving {
+            return row_line.into_any_element();
+        }
+
+        let border = cx.theme().border;
+        let menu_bg = if dark {
+            gpui_kit::Hsla::from(gpui_kit::rgb(0x1b202b))
+        } else {
+            gpui_kit::Hsla::from(gpui_kit::rgb(0xffffff))
+        };
+        let mut move_menu = div()
+            .w_full()
+            .mt(px(2.))
+            .mb(px(4.))
+            .p(px(4.))
+            .rounded(px(8.))
+            .bg(menu_bg)
+            .border_1()
+            .border_color(border.opacity(0.9))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(scaled_px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(muted)
+                    .child(self.text("移动到组", "Move to group")),
+            )
+            .child(
+                ui_button::button(("ai-sess-move-none", sid))
+                    .ghost()
+                    .w_full()
+                    .h(px(24.))
+                    .px(px(6.))
+                    .rounded(px(5.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.move_ai_session_to_group(sid, None, cx);
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(scaled_px(11.5))
+                                    .text_color(cx.theme().foreground)
+                                    .child(self.text("未分组", "Ungrouped")),
+                            )
+                            .when(current_group_id.is_none(), |el| {
+                                el.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(11.))
+                                        .text_color(cx.theme().primary),
+                                )
+                            }),
+                    ),
+            );
+
+        for group in &self.ai_assistant.store.groups {
+            let gid = group.id;
+            let gname = group.display_name(self.english);
+            let gcolor = ai_group_color(&group.color_tag, dark);
+            let selected = current_group_id == Some(gid);
+            move_menu = move_menu.child(
+                ui_button::button(("ai-sess-move-to", (sid << 16) ^ gid))
+                    .ghost()
+                    .w_full()
+                    .h(px(24.))
+                    .px(px(6.))
+                    .rounded(px(5.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.move_ai_session_to_group(sid, Some(gid), cx);
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .child(div().size(px(7.)).rounded_full().bg(gcolor).flex_none())
+                                    .child(
+                                        div()
+                                            .text_size(scaled_px(11.5))
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(gname),
+                                    ),
+                            )
+                            .when(selected, |el| {
+                                el.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(11.))
+                                        .text_color(cx.theme().primary),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        move_menu = move_menu.child(
+            ui_button::button(("ai-sess-move-new", sid))
+                .ghost()
+                .w_full()
+                .h(px(24.))
+                .px(px(6.))
+                .rounded(px(5.))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.create_ai_group_and_move_session(sid, window, cx);
+                }))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            ui_button::plus()
+                                .size(px(11.))
+                                .text_color(cx.theme().primary),
+                        )
+                        .child(
+                            div()
+                                .text_size(scaled_px(11.))
+                                .text_color(cx.theme().primary)
+                                .child(self.text("新建组并移入", "New group & move")),
+                        ),
+                ),
+        );
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(row_line)
+            .child(move_menu)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn ai_sidebar_group_header(
+        &self,
+        group: &crate::ai_history::AiChatGroup,
+        member_count: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let dark = cx.theme().mode.is_dark();
+        let muted = cx.theme().muted_foreground;
+        let active_bg = if dark {
+            gpui_kit::white().opacity(0.095)
+        } else {
+            gpui_kit::Hsla::from(gpui_kit::rgb(0xe8ecf4))
+        };
+        let hover_bg = if dark {
+            gpui_kit::white().opacity(0.05)
+        } else {
+            gpui_kit::Hsla::from(gpui_kit::rgb(0xedf0f6))
+        };
+        let gid = group.id;
+        let is_renaming = self.ai_assistant.renaming_group_id == Some(gid);
+        let gcolor = ai_group_color(&group.color_tag, dark);
+
+        if is_renaming {
+            let rename_editor = Input::new(&self.ai_assistant.rename_group_input)
+                .id("ai-group-rename-input")
+                .appearance(false)
+                .bordered(false)
+                .focus_bordered(false)
+                .text_size(scaled_px(11.5))
+                .w_full()
+                .min_w_0();
+            return div()
+                .id(("ai-group-row-rename", gid))
+                .w_full()
+                .mt(px(6.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(7.))
+                .bg(active_bg)
+                .border_1()
+                .border_color(cx.theme().primary.opacity(0.6))
+                .child(rename_editor)
+                .into_any_element();
+        }
+
+        let grp_hover: gpui_kit::SharedString = format!("ai-grp-hdr-{gid}").into();
+        let gname = group.display_name(self.english);
+        let collapsed = group.collapsed;
+
+        div()
+            .id(("ai-group-hdr", gid))
+            .group(grp_hover.clone())
+            .w_full()
+            .mt(px(6.))
+            .h(px(28.))
+            .px(px(4.))
+            .rounded(px(7.))
+            .hover(move |s| s.bg(hover_bg))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(2.))
+            .child(
+                div()
+                    .id(("ai-group-toggle", gid))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_ai_group_collapsed(gid, cx);
+                    }))
+                    .child(
+                        Icon::new(if collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(px(11.))
+                        .flex_none()
+                        .text_color(muted),
+                    )
+                    .child(
+                        div()
+                            .id(("ai-group-dot", gid))
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(gcolor)
+                            .flex_none()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.cycle_ai_group_color(gid, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(scaled_px(11.5))
+                            .line_height(scaled_px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground.opacity(0.92))
+                            .truncate()
+                            .child(gname),
+                    )
+                    .child(
+                        div()
+                            .text_size(scaled_px(10.))
+                            .text_color(muted.opacity(0.85))
+                            .flex_none()
+                            .child(member_count.to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(1.))
+                    .flex_shrink_0()
+                    .opacity(0.0)
+                    .group_hover(grp_hover, |s| s.opacity(1.0))
+                    .child(
+                        ui_button::button(("ai-grp-new-chat", gid))
+                            .ghost()
+                            .size(px(20.))
+                            .px(px(0.))
+                            .rounded(px(5.))
+                            .icon(ui_button::plus().size(px(11.)))
+                            .text_color(muted)
+                            .tooltip(self.text("在组内新建对话", "New chat in group"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.new_ai_session_in_group(Some(gid), window, cx);
+                            })),
+                    )
+                    .child(
+                        ui_button::button(("ai-grp-rename", gid))
+                            .ghost()
+                            .size(px(20.))
+                            .px(px(0.))
+                            .rounded(px(5.))
+                            .text_size(scaled_px(10.5))
+                            .text_color(muted)
+                            .label("✎")
+                            .tooltip(self.text("重命名组", "Rename group"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.begin_rename_ai_group(gid, window, cx);
+                            })),
+                    )
+                    .child(
+                        ui_button::button(("ai-grp-del", gid))
+                            .ghost()
+                            .size(px(20.))
+                            .px(px(0.))
+                            .rounded(px(5.))
+                            .icon(ui_button::trash().size(px(11.)))
+                            .text_color(muted)
+                            .tooltip(self.text(
+                                "删除组（对话保留并回落到未分组）",
+                                "Delete group (keeps conversations as Ungrouped)",
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.delete_ai_group(gid, cx);
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -714,6 +1074,8 @@ impl TrialWorkspace {
             .to_lowercase();
         let now_ms = crate::ai_history::now_unix_ms();
         let active_id = self.ai_assistant.store.active_session_id;
+        let group_filter = self.ai_assistant.group_filter;
+        let groups = &self.ai_assistant.store.groups;
 
         let mut sessions: Vec<&AiChatSession> = self
             .ai_assistant
@@ -721,6 +1083,11 @@ impl TrialWorkspace {
             .sessions
             .iter()
             .filter(|s| {
+                if let Some(target_gid) = group_filter
+                    && s.group_id != target_gid
+                {
+                    return false;
+                }
                 if search_query.is_empty() {
                     return true;
                 }
@@ -740,9 +1107,67 @@ impl TrialWorkspace {
 
         let sidebar_scroll = scroll_handle("ai-sessions-sidebar-scroll", window, cx);
         let mut list = div().flex().flex_col().gap(px(2.)).w_full();
-        let mut last_group: Option<crate::ai_history::SessionTimeGroup> = None;
 
-        if sessions.is_empty() {
+        if !groups.is_empty() && search_query.is_empty() && group_filter.is_none() {
+            // 1. Custom project groups (collapsible, with member count & quick actions)
+            for group in groups {
+                let members: Vec<&AiChatSession> = sessions
+                    .iter()
+                    .copied()
+                    .filter(|s| s.group_id == Some(group.id))
+                    .collect();
+                list = list.child(self.ai_sidebar_group_header(group, members.len(), cx));
+                if !group.collapsed {
+                    if members.is_empty() {
+                        list = list.child(
+                            div()
+                                .pl(px(22.))
+                                .py(px(3.))
+                                .text_size(scaled_px(11.))
+                                .text_color(muted.opacity(0.75))
+                                .child(self.text("暂无对话 · 点击 + 新建", "Empty · click +")),
+                        );
+                    } else {
+                        for session in members {
+                            list = list.child(
+                                div()
+                                    .pl(px(10.))
+                                    .w_full()
+                                    .child(self.ai_sidebar_session_row(session, active_id, cx)),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 2. Ungrouped conversations grouped by Pinned + Time bucket
+            let ungrouped: Vec<&AiChatSession> = sessions
+                .iter()
+                .copied()
+                .filter(|s| s.group_id.is_none())
+                .collect();
+            if !ungrouped.is_empty() {
+                let mut last_group: Option<crate::ai_history::SessionTimeGroup> = None;
+                for session in ungrouped {
+                    let tgroup = crate::ai_history::session_time_group(session, now_ms);
+                    if last_group != Some(tgroup) {
+                        last_group = Some(tgroup);
+                        list = list.child(
+                            div()
+                                .px(px(10.))
+                                .pt(px(10.))
+                                .pb(px(3.))
+                                .text_size(scaled_px(10.5))
+                                .line_height(scaled_px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(muted.opacity(0.85))
+                                .child(tgroup.label(english)),
+                        );
+                    }
+                    list = list.child(self.ai_sidebar_session_row(session, active_id, cx));
+                }
+            }
+        } else if sessions.is_empty() {
             list = list.child(
                 div()
                     .px(px(10.))
@@ -752,10 +1177,11 @@ impl TrialWorkspace {
                     .child(self.text("没有匹配的对话记录", "No matching conversations")),
             );
         } else {
+            let mut last_group: Option<crate::ai_history::SessionTimeGroup> = None;
             for session in sessions {
-                let group = crate::ai_history::session_time_group(session, now_ms);
-                if last_group != Some(group) {
-                    last_group = Some(group);
+                let tgroup = crate::ai_history::session_time_group(session, now_ms);
+                if last_group != Some(tgroup) {
+                    last_group = Some(tgroup);
                     list = list.child(
                         div()
                             .px(px(10.))
@@ -765,12 +1191,102 @@ impl TrialWorkspace {
                             .line_height(scaled_px(14.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(muted.opacity(0.85))
-                            .child(group.label(english)),
+                            .child(tgroup.label(english)),
                     );
                 }
                 list = list.child(self.ai_sidebar_session_row(session, active_id, cx));
             }
         }
+
+        let group_filter_strip = (!groups.is_empty()).then(|| {
+            let mut row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .pt(px(2.));
+            let chip = |id: (&'static str, u64),
+                        label: String,
+                        dot: Option<gpui_kit::Hsla>,
+                        active: bool| {
+                let bg = if active {
+                    cx.theme().primary.opacity(if dark { 0.22 } else { 0.13 })
+                } else if dark {
+                    gpui_kit::white().opacity(0.05)
+                } else {
+                    gpui_kit::Hsla::from(gpui_kit::rgb(0xeaeef5))
+                };
+                div()
+                    .id(id)
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(if active {
+                        cx.theme().primary.opacity(0.45)
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(dot.map(|c| div().size(px(6.)).rounded_full().bg(c).flex_none()))
+                    .child(
+                        div()
+                            .text_size(scaled_px(10.5))
+                            .line_height(scaled_px(14.))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active { cx.theme().primary } else { muted })
+                            .max_w(px(90.))
+                            .truncate()
+                            .child(label),
+                    )
+            };
+            row = row.child(
+                chip(
+                    ("ai-grp-filter-all", 0),
+                    self.text("全部", "All").to_owned(),
+                    None,
+                    group_filter.is_none(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_ai_group_filter(None, cx);
+                })),
+            );
+            for g in groups {
+                let gid = g.id;
+                let gcolor = ai_group_color(&g.color_tag, dark);
+                row = row.child(
+                    chip(
+                        ("ai-grp-filter", gid),
+                        g.display_name(english),
+                        Some(gcolor),
+                        group_filter == Some(Some(gid)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_ai_group_filter(Some(Some(gid)), cx);
+                    })),
+                );
+            }
+            row = row.child(
+                chip(
+                    ("ai-grp-filter-none", 1),
+                    self.text("未分组", "Ungrouped").to_owned(),
+                    None,
+                    group_filter == Some(None),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_ai_group_filter(Some(None), cx);
+                })),
+            );
+            row
+        });
 
         let ready_engines = self
             .ai_assistant
@@ -880,42 +1396,91 @@ impl TrialWorkspace {
                     .flex_col()
                     .gap(px(6.))
                     .child(
-                        ui_button::button("ai-new-session-btn")
+                        div()
                             .w_full()
-                            .h(px(34.))
-                            .px(px(10.))
-                            .rounded(px(8.))
-                            .custom(
-                                ButtonCustomVariant::new(cx)
-                                    .color(cx.theme().transparent)
-                                    .foreground(cx.theme().foreground)
-                                    .hover(hover_bg)
-                                    .active(active_bg)
-                                    .shadow(false),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.new_ai_session(window, cx);
-                            }))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
                             .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        ui_button::plus()
-                                            .size(px(14.))
-                                            .text_color(cx.theme().foreground.opacity(0.85)),
+                                ui_button::button("ai-new-session-btn")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(32.))
+                                    .px(px(9.))
+                                    .rounded(px(8.))
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .color(cx.theme().transparent)
+                                            .foreground(cx.theme().foreground)
+                                            .hover(hover_bg)
+                                            .active(active_bg)
+                                            .shadow(false),
                                     )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.new_ai_session(window, cx);
+                                    }))
                                     .child(
                                         div()
-                                            .text_size(scaled_px(12.5))
-                                            .line_height(scaled_px(17.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(self.text("新对话", "New chat")),
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .child(
+                                                ui_button::plus().size(px(13.5)).text_color(
+                                                    cx.theme().foreground.opacity(0.85),
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(scaled_px(12.5))
+                                                    .line_height(scaled_px(17.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .truncate()
+                                                    .child(self.text("新对话", "New chat")),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                ui_button::button("ai-new-group-btn")
+                                    .flex_none()
+                                    .h(px(32.))
+                                    .px(px(8.))
+                                    .rounded(px(8.))
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .color(cx.theme().transparent)
+                                            .foreground(muted)
+                                            .hover(hover_bg)
+                                            .active(active_bg)
+                                            .shadow(false),
+                                    )
+                                    .tooltip(self.text(
+                                        "新建项目分组（按项目归档对话）",
+                                        "New project group",
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_ai_group(window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                Icon::new(IconName::FolderOpen)
+                                                    .size(px(13.))
+                                                    .text_color(muted),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(scaled_px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(self.text("新建组", "Group")),
+                                            ),
                                     ),
                             ),
                     )
+                    .children(group_filter_strip)
                     .children(
                         motion::collapse_progress(
                             "ai-sidebar-search-collapse",
@@ -2212,6 +2777,7 @@ impl TrialWorkspace {
         };
         let copy_text = msg.text.clone();
         let edit_text = msg.text.clone();
+        let edit_attachments = msg.attachments.clone();
         let msg_grp: gpui_kit::SharedString = format!("ai-user-msg-{msg_id}").into();
 
         div()
@@ -2305,10 +2871,16 @@ impl TrialWorkspace {
                             .rounded(px(5.))
                             .text_size(scaled_px(10.5))
                             .text_color(muted)
-                            .label(self.text("重新编辑", "Edit"))
+                            .label(self.text("编辑重发", "Edit & resend"))
                             .disabled(self.ai_assistant.running)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.apply_ai_suggestion(edit_text.clone(), window, cx);
+                                this.begin_edit_ai_user_message(
+                                    msg_id,
+                                    edit_text.clone(),
+                                    edit_attachments.clone(),
+                                    window,
+                                    cx,
+                                );
                             })),
                     ),
             )
@@ -2802,6 +3374,55 @@ impl TrialWorkspace {
                     })),
             );
         }
+        let synced_here = self.ai_assistant.synced_msg_id == Some(msg_id);
+        if let Some(recommended) = crate::ai_history::extract_recommended_settings(
+            &msg.text,
+            msg.trace.as_ref(),
+            self.mode,
+            self.current(),
+        ) {
+            let tip_tags = recommended.summary_tags.join(" · ");
+            let tip = if self.english {
+                format!("Fill recommended parameters into Inspector without running: {tip_tags}")
+            } else {
+                format!("仅将推荐参数填入右侧参数检验器供微调：{tip_tags}")
+            };
+            actions_row = actions_row.child(
+                ui_button::button(("ai-msg-sync-params", msg_id))
+                    .ghost()
+                    .h(px(24.))
+                    .px(px(7.))
+                    .rounded(px(6.))
+                    .text_size(scaled_px(11.))
+                    .text_color(if synced_here {
+                        cx.theme().success
+                    } else {
+                        accent
+                    })
+                    .tooltip(tip)
+                    .label(if synced_here {
+                        self.text("已填入检验器", "Synced")
+                    } else {
+                        self.text("填入检验器微调", "Sync to Inspector")
+                    })
+                    .disabled(self.busy())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.sync_ai_recommended_settings(msg_id, recommended.clone(), window, cx);
+                    })),
+            );
+        } else if synced_here {
+            actions_row = actions_row.child(
+                ui_button::button(("ai-msg-sync-done", msg_id))
+                    .ghost()
+                    .h(px(24.))
+                    .px(px(7.))
+                    .rounded(px(6.))
+                    .text_size(scaled_px(11.))
+                    .text_color(cx.theme().success)
+                    .icon(Icon::new(IconName::Check).size(px(12.)))
+                    .label(self.text("已填入检验器", "Synced")),
+            );
+        }
 
         agent_col.child(actions_row).into_any_element()
     }
@@ -3132,7 +3753,6 @@ impl TrialWorkspace {
     #[inline(never)]
     fn ai_composer_card(
         &self,
-        elapsed_secs: f32,
         composer_bounds: &Measured,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3200,8 +3820,25 @@ impl TrialWorkspace {
             window,
             cx,
         );
+        // Incremental phase integration eliminates focus/blur jumps and reverse-spin.
+        let now = cx.background_executor().now();
+        let dt = self
+            .ai_assistant
+            .shimmer_last_tick
+            .replace(Some(now))
+            .map_or(0.0, |prev| {
+                now.saturating_duration_since(prev)
+                    .as_secs_f32()
+                    .clamp(0.0, 0.05)
+            });
         let shimmer_speed = 0.17 + 0.34 * energy;
-        let shimmer_phase = elapsed_secs * shimmer_speed;
+        let shimmer_phase = if reduce_motion {
+            0.08
+        } else {
+            let next = (self.ai_assistant.shimmer_phase.get() + dt * shimmer_speed).rem_euclid(1.0);
+            self.ai_assistant.shimmer_phase.set(next);
+            next
+        };
 
         let composer_surface = if dark {
             gpui_kit::Hsla::from(gpui_kit::rgb(0x1f2430))
@@ -3209,6 +3846,7 @@ impl TrialWorkspace {
             gpui_kit::Hsla::from(gpui_kit::rgb(0xffffff))
         };
 
+        let weak_for_paste = cx.weak_entity();
         let prompt_editor = Textarea::new(&self.ai_assistant.prompt_input)
             .accessibility_id("trial.ai-prompt")
             .aria_label(self.text("输入自然语言媒体处理需求", "Enter media processing request"))
@@ -3218,7 +3856,47 @@ impl TrialWorkspace {
             .text_size(scaled_px(13.))
             .line_height(scaled_px(19.))
             .w_full()
-            .min_w_0();
+            .min_w_0()
+            .on_paste(move |clipboard, _window, cx| {
+                weak_for_paste
+                    .update(cx, |this, cx| this.handle_ai_composer_paste(clipboard, cx))
+                    .unwrap_or(false)
+            });
+
+        let editing_banner = self.ai_assistant.editing_user_msg_id.map(|_| {
+            div()
+                .w_full()
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(7.))
+                .bg(cx.theme().primary.opacity(if dark { 0.14 } else { 0.08 }))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(scaled_px(11.))
+                        .text_color(accent)
+                        .child(self.text(
+                            "正在编辑历史消息并重发（将替换该轮及后续回复）",
+                            "Editing previous message to resend (replaces turn & replies)",
+                        )),
+                )
+                .child(
+                    ui_button::button("ai-cancel-edit-msg")
+                        .ghost()
+                        .h(px(20.))
+                        .px(px(6.))
+                        .rounded(px(5.))
+                        .text_size(scaled_px(10.5))
+                        .text_color(muted)
+                        .label(self.text("取消", "Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_edit_ai_user_message(cx);
+                        })),
+                )
+        });
 
         let has_attachments = !self.ai_assistant.attached_files.is_empty();
         let attached_strip =
@@ -3300,16 +3978,14 @@ impl TrialWorkspace {
             .w_full()
             .max_w(px(780.))
             .mx_auto()
-            .px(px(10.))
-            .pt(px(8.))
-            .pb(px(12.))
+            .p(px(10.))
             .child(measure(composer_bounds))
             .child(crate::ai_effects::wavy_shimmer_border_canvas(
                 crate::ai_effects::WavyShimmerStyle {
                     phase: shimmer_phase,
                     energy,
-                    radius: 14.0,
-                    pad: 10.0,
+                    radius: f32::from(px(14.)),
+                    pad: f32::from(px(10.)),
                     dark,
                     reduce_motion,
                     border,
@@ -3327,6 +4003,7 @@ impl TrialWorkspace {
                     .px(px(14.))
                     .pt(px(11.))
                     .pb(px(9.))
+                    .children(editing_banner)
                     .children(attached_strip)
                     .child(div().w_full().min_w_0().min_h(px(28.)).child(prompt_editor))
                     .child(
@@ -3738,7 +4415,7 @@ impl TrialWorkspace {
         let composer_bounds_state =
             window.use_keyed_state("ai-composer-box-bounds", cx, |_, _| Measured::default());
         let composer_bounds = composer_bounds_state.read(cx).clone();
-        let composer_card = self.ai_composer_card(elapsed_secs, &composer_bounds, window, cx);
+        let composer_card = self.ai_composer_card(&composer_bounds, window, cx);
         let picker_popover = self.ai_picker_popover(&composer_bounds, window, cx);
 
         let viewport_w = window.viewport_size().width;

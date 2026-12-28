@@ -8,10 +8,10 @@
 //!    over processing media thumbnails that organically resolves away as progress approaches 100%.
 
 use gpui_kit::{
-    Bounds, HighlightStyle, Hsla, IntoElement, PathBuilder, Pixels, Point, Rgba, Styled,
-    StyledText, Window, canvas, fill, linear_color_stop, linear_gradient, point, px, rgb, size,
+    Bounds, HighlightStyle, Hsla, IntoElement, Pixels, Rgba, Styled, StyledText, Window, canvas,
+    fill, linear_color_stop, linear_gradient, point, px, quad, rgb, size, transparent_black,
 };
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::TAU;
 use std::ops::Range;
 
 type Rect = Bounds<Pixels>;
@@ -19,9 +19,9 @@ type Rect = Bounds<Pixels>;
 /// Parameters driving the composer's flowing spectrum border.
 #[derive(Clone, Copy)]
 pub(crate) struct WavyShimmerStyle {
-    /// Continuous clock phase in turns (e.g. elapsed seconds / period).
+    /// Continuous clock phase in turns `[0.0, 1.0)` integrated incrementally per frame.
     pub phase: f32,
-    /// Energy level in `0.0..=1.0` (`0.0` calm idle, `0.65` focused, `1.0` actively running).
+    /// Energy level in `0.0..=1.0` (`0.0` calm idle, `0.68` focused, `1.0` actively running).
     pub energy: f32,
     /// Corner radius of the inner composer surface (in logical px).
     pub radius: f32,
@@ -49,112 +49,6 @@ fn mix_color(a: Hsla, b: Hsla, t: f32) -> Hsla {
         b: lerp_f32(ra.b, rb.b, t),
         a: lerp_f32(ra.a, rb.a, t),
     })
-}
-
-fn rounded_radius(rect: Rect, radius: f32) -> f32 {
-    let w = f32::from(rect.size.width).max(1.0);
-    let h = f32::from(rect.size.height).max(1.0);
-    radius.clamp(0.0, (w.min(h) * 0.5).max(0.0))
-}
-
-fn rounded_perimeter_len(rect: Rect, radius: f32) -> f32 {
-    let w = f32::from(rect.size.width).max(1.0);
-    let h = f32::from(rect.size.height).max(1.0);
-    let r = rounded_radius(rect, radius);
-    (2.0 * ((w - 2.0 * r).max(0.0) + (h - 2.0 * r).max(0.0)) + TAU * r).max(1.0)
-}
-
-/// Samples a point `(x, y)` and $C^1$-continuous unit outward normal `(nx, ny)` along a rounded
-/// rectangle's perimeter for arc-length-normalized coordinate `u ∈ [0, 1)` (clockwise from the
-/// start of the top edge).
-fn sample_rounded_rect_normal(rect: Rect, radius: f32, u: f32) -> (f32, f32, f32, f32) {
-    let x0 = f32::from(rect.origin.x);
-    let y0 = f32::from(rect.origin.y);
-    let w = f32::from(rect.size.width).max(1.0);
-    let h = f32::from(rect.size.height).max(1.0);
-    let x1 = x0 + w;
-    let y1 = y0 + h;
-    let r = rounded_radius(rect, radius);
-    let top_len = (w - 2.0 * r).max(0.0);
-    let right_len = (h - 2.0 * r).max(0.0);
-    let arc_len = FRAC_PI_2 * r;
-    let perimeter = rounded_perimeter_len(rect, radius);
-    let mut s = u.rem_euclid(1.0) * perimeter;
-
-    if s <= top_len {
-        return (x0 + r + s, y0, 0.0, -1.0);
-    }
-    s -= top_len;
-    if s <= arc_len && r > 0.01 {
-        let a = -FRAC_PI_2 + (s / arc_len) * FRAC_PI_2;
-        let (sa, ca) = a.sin_cos();
-        return (x1 - r + r * ca, y0 + r + r * sa, ca, sa);
-    }
-    s -= arc_len;
-    if s <= right_len {
-        return (x1, y0 + r + s, 1.0, 0.0);
-    }
-    s -= right_len;
-    if s <= arc_len && r > 0.01 {
-        let a = (s / arc_len) * FRAC_PI_2;
-        let (sa, ca) = a.sin_cos();
-        return (x1 - r + r * ca, y1 - r + r * sa, ca, sa);
-    }
-    s -= arc_len;
-    if s <= top_len {
-        return (x1 - r - s, y1, 0.0, 1.0);
-    }
-    s -= top_len;
-    if s <= arc_len && r > 0.01 {
-        let a = FRAC_PI_2 + (s / arc_len) * FRAC_PI_2;
-        let (sa, ca) = a.sin_cos();
-        return (x0 + r + r * ca, y1 - r + r * sa, ca, sa);
-    }
-    s -= arc_len;
-    if s <= right_len {
-        return (x0, y1 - r - s, -1.0, 0.0);
-    }
-    s -= right_len;
-    if r > 0.01 {
-        let a = PI + (s / arc_len.max(0.001)).clamp(0.0, 1.0) * FRAC_PI_2;
-        let (sa, ca) = a.sin_cos();
-        (x0 + r + r * ca, y0 + r + r * sa, ca, sa)
-    } else {
-        (x0, y0, 0.0, -1.0)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct RoundedPerimeter {
-    rect: Rect,
-    radius: f32,
-    outset: f32,
-}
-
-impl RoundedPerimeter {
-    fn sample(self, u: f32) -> Point<Pixels> {
-        let (x, y, nx, ny) = sample_rounded_rect_normal(self.rect, self.radius, u);
-        point(px(x + nx * self.outset), px(y + ny * self.outset))
-    }
-
-    fn length(self) -> f32 {
-        rounded_perimeter_len(self.rect, self.radius) + TAU * self.outset
-    }
-
-    /// Strokes the whole closed outline, sampled every ~2.5 px of arc length so the rounded
-    /// corners stay perfectly round instead of being chamfered by a coarse polyline.
-    fn paint_closed(self, window: &mut Window, stroke_width: f32, color: Hsla) {
-        let steps = (self.length() / 2.5).clamp(96.0, 1200.0) as usize;
-        let mut path = PathBuilder::stroke(px(stroke_width));
-        path.move_to(self.sample(0.0));
-        for i in 1..steps {
-            path.line_to(self.sample(i as f32 / steps as f32));
-        }
-        path.close();
-        if let Ok(built) = path.build() {
-            window.paint_path(built, color);
-        }
-    }
 }
 
 /// Google brand spectrum (blue → red → yellow → green), tuned per theme for legibility.
@@ -186,65 +80,77 @@ fn spectrum_at(palette: &[Hsla; 4], t: f32) -> Hsla {
     mix_color(palette[i], palette[(i + 1) % 4], f)
 }
 
-/// Two soft highlights travelling around the frame (opposite each other).
-fn highlight_at(u: f32, phase: f32) -> f32 {
-    let bump = |center: f32| {
-        let d = (u - center + 0.5).rem_euclid(1.0) - 0.5;
-        (-(d / 0.13).powi(2)).exp()
-    };
-    bump(phase * 0.5).max(bump(phase * 0.5 + 0.5) * 0.7)
-}
-
-/// Strokes one outline ring as short arc-length chunks, each painted with a linear gradient
-/// between its end colours — the spectrum flows continuously through straight edges and corners.
-#[allow(clippy::too_many_arguments)]
-fn paint_spectrum_ring(
+/// Paints a concentric rounded GPU quad carrying a rotating 4-colour spectrum with zero CPU path
+/// tessellation. Three orthogonal rotating linear gradients keep all four brand colours vivid on
+/// opposite sides without muddying the center. The opaque composer surface painted on top masks the
+/// interior cleanly into a crisp rounded border + soft stacked glow.
+fn paint_spectrum_quad_layer(
     window: &mut Window,
-    ring: RoundedPerimeter,
-    chunks: usize,
-    stroke_width: f32,
+    rect: Rect,
+    radius: f32,
+    outset: f32,
     palette: &[Hsla; 4],
     phase: f32,
-    alpha_at: impl Fn(f32) -> f32,
+    alpha: f32,
 ) {
-    const SUB_STEPS: usize = 10;
-    for i in 0..chunks {
-        let u0 = i as f32 / chunks as f32;
-        let u1 = (i + 1) as f32 / chunks as f32;
-        let a0 = alpha_at(u0);
-        let a1 = alpha_at(u1);
-        if a0 <= 0.004 && a1 <= 0.004 {
-            continue;
-        }
-        let p0 = ring.sample(u0);
-        let p1 = ring.sample(u1);
-        let mut path = PathBuilder::stroke(px(stroke_width));
-        path.move_to(p0);
-        for k in 1..=SUB_STEPS {
-            path.line_to(ring.sample(u0 + (u1 - u0) * k as f32 / SUB_STEPS as f32));
-        }
-        let Ok(built) = path.build() else {
-            continue;
-        };
-        let dx = f32::from(p1.x - p0.x);
-        let dy = f32::from(p1.y - p0.y);
-        // GPUI gradients follow CSS angles: 0° points up, 90° points right.
-        let angle = (dy.atan2(dx).to_degrees() + 90.0).rem_euclid(360.0);
-        let c0 = spectrum_at(palette, u0 - phase);
-        let c1 = spectrum_at(palette, u1 - phase);
-        window.paint_path(
-            built,
+    if alpha <= 0.003 {
+        return;
+    }
+    let layer_rect = Rect::new(
+        point(rect.origin.x - px(outset), rect.origin.y - px(outset)),
+        size(
+            rect.size.width + px(outset * 2.0),
+            rect.size.height + px(outset * 2.0),
+        ),
+    );
+    let corner = px((radius + outset).max(0.0));
+    let angle = (phase * 360.0).rem_euclid(360.0);
+    let c0 = spectrum_at(palette, -phase);
+    let c1 = spectrum_at(palette, 0.25 - phase);
+    let c2 = spectrum_at(palette, 0.50 - phase);
+    let c3 = spectrum_at(palette, 0.75 - phase);
+
+    // Base axis: opposite colours (c0 ↔ c2)
+    window.paint_quad(
+        fill(
+            layer_rect,
             linear_gradient(
                 angle,
-                linear_color_stop(c0.opacity(a0), 0.0),
-                linear_color_stop(c1.opacity(a1), 1.0),
+                linear_color_stop(c0.opacity(alpha), 0.0),
+                linear_color_stop(c2.opacity(alpha), 1.0),
             ),
-        );
-    }
+        )
+        .corner_radii(corner),
+    );
+    // Orthogonal side lobe +90° (c1 fades to transparent by mid-axis so it never dulls c3)
+    window.paint_quad(
+        fill(
+            layer_rect,
+            linear_gradient(
+                (angle + 90.0).rem_euclid(360.0),
+                linear_color_stop(c1.opacity(alpha * 0.90), 0.0),
+                linear_color_stop(c1.opacity(0.0), 0.54),
+            ),
+        )
+        .corner_radii(corner),
+    );
+    // Orthogonal side lobe +270° (c3 fades to transparent by mid-axis)
+    window.paint_quad(
+        fill(
+            layer_rect,
+            linear_gradient(
+                (angle + 270.0).rem_euclid(360.0),
+                linear_color_stop(c3.opacity(alpha * 0.90), 0.0),
+                linear_color_stop(c3.opacity(0.0), 0.54),
+            ),
+        )
+        .corner_radii(corner),
+    );
 }
 
-/// Renders an absolute overlay canvas painting the composer's **flowing Google-spectrum border**:
-/// a crisp 1.5 px multicolour rim on the exact rounded outline plus a soft stacked glow outside.
+/// Renders an absolute overlay canvas painting the composer's **flowing Google-spectrum border**
+/// purely via GPU `paint_quad` layers (zero Lyon CPU path tessellation, <0.1 ms/frame):
+/// concentric soft outer glow quads + a crisp multicolour rim masked by the opaque inner surface.
 pub(crate) fn wavy_shimmer_border_canvas(style: WavyShimmerStyle) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -266,50 +172,50 @@ pub(crate) fn wavy_shimmer_border_canvas(style: WavyShimmerStyle) -> impl IntoEl
                 style.phase
             };
             let palette = google_spectrum(style.dark);
-            let perimeter = rounded_perimeter_len(rect, style.radius);
-            let chunks = (perimeter / 34.0).clamp(36.0, 84.0) as usize;
-            let theme_gain = if style.dark { 1.0 } else { 0.95 };
+            let theme_gain = if style.dark { 1.0 } else { 0.88 };
 
-            // 1. Soft outer glow: stacked strokes fading outward, brighter at the highlights and
-            //    with the energy level (idle whisper → focused → running bloom).
-            let glow_gain = (0.28 + 0.72 * energy) * theme_gain;
-            for &(outset, stroke_w, alpha) in &[
-                (1.2_f32, 2.8_f32, 0.30_f32),
-                (2.8, 5.2, 0.13),
-                (5.0, 8.6, 0.055),
-            ] {
-                if outset + stroke_w * 0.5 > inset + 1.5 {
+            // 1. Soft stacked outer glow quads (outmost → innermost), scaling smoothly with energy.
+            let glow_gain = (0.24 + 0.76 * energy) * theme_gain;
+            for &(outset, alpha) in &[(7.0_f32, 0.085_f32), (4.2, 0.16), (2.2, 0.28)] {
+                if outset > inset + 0.5 {
                     continue;
                 }
-                let ring = RoundedPerimeter {
+                paint_spectrum_quad_layer(
+                    window,
                     rect,
-                    radius: style.radius,
+                    style.radius,
                     outset,
-                };
-                paint_spectrum_ring(window, ring, chunks, stroke_w, &palette, phase, |u| {
-                    alpha * glow_gain * (0.28 + 0.72 * highlight_at(u, phase))
-                });
+                    &palette,
+                    phase,
+                    alpha * glow_gain,
+                );
             }
 
-            // 2. Structural hairline so the frame keeps its shape even where the spectrum is faint.
-            let rim = RoundedPerimeter {
-                rect,
-                radius: style.radius,
-                outset: 0.0,
-            };
-            rim.paint_closed(window, 1.0, style.border.opacity(0.55));
-
-            // 3. Crisp multicolour rim on the exact outline (corners included).
-            let rim_base = (0.62 + 0.38 * energy) * if style.dark { 0.95 } else { 1.0 };
-            paint_spectrum_ring(
+            // 2. Crisp multicolour rim just outside the opaque composer card.
+            let rim_outset = 1.45 + 0.35 * energy;
+            let rim_alpha = (0.64 + 0.36 * energy) * if style.dark { 0.96 } else { 1.0 };
+            paint_spectrum_quad_layer(
                 window,
-                rim,
-                chunks,
-                1.5 + 0.3 * energy,
+                rect,
+                style.radius,
+                rim_outset,
                 &palette,
                 phase,
-                |u| rim_base * (0.72 + 0.28 * highlight_at(u, phase)),
+                rim_alpha,
             );
+
+            // 3. Subtle structural hairline so the outline keeps definition at low energy.
+            window.paint_quad(quad(
+                Rect::new(
+                    point(rect.origin.x - px(0.5), rect.origin.y - px(0.5)),
+                    size(rect.size.width + px(1.0), rect.size.height + px(1.0)),
+                ),
+                px(style.radius + 0.5),
+                transparent_black(),
+                px(1.0),
+                style.border.opacity(0.45),
+                Default::default(),
+            ));
         },
     )
     .absolute()

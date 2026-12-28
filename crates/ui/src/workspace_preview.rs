@@ -18,8 +18,8 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName};
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Image, ImageFormat, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
-    RenderImage, Styled, StyledImage, Task, Window, canvas, div, img, point,
-    prelude::FluentBuilder, relative, size, white,
+    Point, RenderImage, Styled, StyledImage, Task, Window, canvas, div, fill, img, point,
+    prelude::FluentBuilder, quad, relative, size, transparent_black, white,
 };
 
 use crate::{
@@ -43,6 +43,28 @@ pub(super) enum ScrubTarget {
     Playhead,
     TrimStart,
     TrimEnd,
+    TrimRange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CropDragHandle {
+    Top,
+    Bottom,
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Move,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CompareOutputState {
+    pub path: PathBuf,
+    pub bytes: u64,
+    /// When playing video/audio in Compare mode: `true` plays the exported output, `false` plays original.
+    pub play_output: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -143,6 +165,16 @@ pub(super) struct PreviewState {
     pub split_ratio: f32,
     pub dragging_split: bool,
     pub dragging_timeline: Option<ScrubTarget>,
+    /// `(anchor_time, initial_trim_start, initial_trim_end)` while dragging the middle `[In — Out]` bar.
+    pub trim_range_drag: Option<(f64, f64, f64)>,
+    /// Interactive visual crop overlay on the preview stage (syncs live to `settings.crop`).
+    pub crop_edit_mode: bool,
+    /// Action/Title safe frame (90% / 80%) & rule-of-thirds overlay on the preview stage.
+    pub safe_frame: bool,
+    pub dragging_crop: Option<CropDragHandle>,
+    pub crop_drag_origin: Option<(Point<Pixels>, core::Crop)>,
+    /// Built-in Source vs Exported Output A/B compare mode in Theater preview.
+    pub compare_output: Option<CompareOutputState>,
     pub playing: bool,
     pub loading_since: Option<Instant>,
     pub crop_detecting: bool,
@@ -197,6 +229,12 @@ impl Default for PreviewState {
             split_ratio: 0.5,
             dragging_split: false,
             dragging_timeline: None,
+            trim_range_drag: None,
+            crop_edit_mode: false,
+            safe_frame: false,
+            dragging_crop: None,
+            crop_drag_origin: None,
+            compare_output: None,
             playing: false,
             loading_since: None,
             crop_detecting: false,
@@ -644,6 +682,10 @@ impl TrialWorkspace {
             self.preview.error = None;
             self.preview.audio_error = None;
             self.preview.test_clip_info = None;
+            self.preview.compare_output = None;
+            self.preview.crop_edit_mode = false;
+            self.preview.dragging_crop = None;
+            self.preview.crop_drag_origin = None;
             self.preview.target_file_exists = path.is_file();
         } else if info.duration > 0. && (self.preview.duration - info.duration).abs() > 0.05 {
             self.preview.duration = info.duration;
@@ -672,6 +714,30 @@ impl TrialWorkspace {
                 self.schedule_audio_waveform(path.clone(), settings.clone(), delay, window, cx);
             }
             if self.preview.playing {
+                if let Some(cmp) = self.preview.compare_output.clone() {
+                    let play_path = if cmp.play_output && cmp.path.is_file() {
+                        cmp.path
+                    } else {
+                        path.clone()
+                    };
+                    let cmp_settings = Settings::new(Mode::Media);
+                    let sig = visual_settings_signature(&play_path, &cmp_settings, 0);
+                    if sig != self.preview.stream_settings_sig && play_path.is_file() {
+                        let dur = self.preview.duration.max(info.duration).max(0.5);
+                        self.start_playback_stream(
+                            play_path,
+                            cmp_settings,
+                            kind,
+                            info.has_audio,
+                            0,
+                            true,
+                            dur,
+                            window,
+                            cx,
+                        );
+                    }
+                    return;
+                }
                 let sig = visual_settings_signature(&path, &settings, 0);
                 if sig != self.preview.stream_settings_sig {
                     let dur = self.preview.duration;
@@ -693,6 +759,33 @@ impl TrialWorkspace {
 
         // During smooth streaming playback, only restart the stream if visual/audio settings or theater changed.
         if self.preview.playing {
+            if let Some(cmp) = self.preview.compare_output.clone() {
+                let play_path = if cmp.play_output && cmp.path.is_file() {
+                    cmp.path
+                } else {
+                    path.clone()
+                };
+                if kind != PreviewKind::Image && kind != PreviewKind::Pdf && play_path.is_file() {
+                    let cmp_settings = Settings::new(Mode::Media);
+                    let stream_dim = 1280;
+                    let sig = visual_settings_signature(&play_path, &cmp_settings, stream_dim);
+                    if sig != self.preview.stream_settings_sig {
+                        let dur = self.preview.duration.max(info.duration).max(0.5);
+                        self.start_playback_stream(
+                            play_path,
+                            cmp_settings,
+                            kind,
+                            info.has_audio,
+                            stream_dim,
+                            true,
+                            dur,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                return;
+            }
             if let Some(ov) = self.preview.playback_override.clone() {
                 let ov_settings = Settings::new(Mode::Media);
                 let stream_dim = 1280;
@@ -743,12 +836,25 @@ impl TrialWorkspace {
         } else {
             760
         };
-        let sig = preview_signature(&path, self.preview.timestamp, &settings, max_dim);
+        let compare_path = self
+            .preview
+            .compare_output
+            .as_ref()
+            .filter(|c| c.path.is_file())
+            .map(|c| c.path.clone());
+        let mut sig = preview_signature(&path, self.preview.timestamp, &settings, max_dim);
+        if let Some(cmp_p) = &compare_path {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            sig.hash(&mut h);
+            "compare".hash(&mut h);
+            cmp_p.hash(&mut h);
+            sig = h.finish();
+        }
         if sig == self.preview.signature {
             return;
         }
         self.preview.signature = sig;
-        let delay = if row_changed {
+        let delay = if row_changed || compare_path.is_some() {
             Duration::from_millis(0)
         } else if kind == PreviewKind::Image {
             Duration::from_millis(120)
@@ -855,10 +961,64 @@ impl TrialWorkspace {
             if cancel.is_cancelled() {
                 return;
             }
+            let compare_target = this
+                .read_with(cx, |this, _| this.preview.compare_output.clone())
+                .ok()
+                .flatten()
+                .filter(|c| c.path.is_file());
             let cancel_bg = cancel.clone();
             let rendered = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some(cmp) = compare_target {
+                        let decode_one = |p: &std::path::Path| -> std::result::Result<
+                            core::libff::PreviewFrame,
+                            String,
+                        > {
+                            let ext = p
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.to_ascii_lowercase())
+                                .unwrap_or_default();
+                            if ext == "pdf" {
+                                engine
+                                    .render_pdf_preview(p, 1, max_dim)
+                                    .map_err(|e| e.to_string())
+                            } else if matches!(
+                                ext.as_str(),
+                                "svg"
+                                    | "icns"
+                                    | "ico"
+                                    | "qoi"
+                                    | "dds"
+                                    | "ktx2"
+                                    | "tga"
+                                    | "bmp"
+                                    | "tiff"
+                                    | "tif"
+                                    | "avif"
+                            ) {
+                                core::libff::render_raster_preview(p, max_dim)
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                let mut pass = Settings::new(Mode::Media);
+                                pass.format = Format::Mp4;
+                                core::render_preview_pair(
+                                    &engine, p, timestamp, &pass, max_dim, &cancel_bg,
+                                )
+                                .map(|pair| pair.raw)
+                            }
+                        };
+                        let raw = decode_one(&path)?;
+                        let filtered = decode_one(&cmp.path)?;
+                        let source_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
+                        return Ok(core::libff::PreviewPair {
+                            raw,
+                            filtered,
+                            source_bytes,
+                            encoded_bytes: Some(cmp.bytes),
+                        });
+                    }
                     let ext = path
                         .extension()
                         .and_then(|s| s.to_str())
@@ -1208,6 +1368,7 @@ impl TrialWorkspace {
     pub(super) fn on_preview_theater_closed(&mut self) {
         self.stop_playback_stream();
         self.preview.playback_raw_only = false;
+        self.preview.compare_output = None;
         if self.preview.playback_override.take().is_some() {
             if let Some((_, _, info, _, _)) = self.selected_preview_row() {
                 self.preview.duration = info.duration.max(0.);
@@ -1220,6 +1381,54 @@ impl TrialWorkspace {
         } else {
             self.preview.signature = 0;
         }
+    }
+
+    pub(super) fn open_compare_in_theater(
+        &mut self,
+        row_id: u64,
+        output_path: PathBuf,
+        output_bytes: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !output_path.is_file() {
+            self.notice = crate::workspace::UiMessage::translated(
+                "输出文件已移动或删除，无法对比",
+                "Exported file no longer exists on disk",
+            );
+            cx.notify();
+            return;
+        }
+        self.details = None;
+        self.stop_preview_workers(Some(window));
+        self.set_selected(Some(row_id), cx);
+        if let Some((_, path, info, _, _)) = self.selected_preview_row() {
+            self.preview.target_row = Some(row_id);
+            self.preview.target_path = Some(path.clone());
+            self.preview.target_file_exists = path.is_file();
+            self.preview.duration = info.duration.max(0.);
+            self.preview.timestamp = 0.;
+            self.preview.source_size = (info.width, info.height);
+            self.preview.raw_size = (0, 0);
+            self.preview.filtered_size = (0, 0);
+            self.preview.image_source_bytes = Some(info.bytes);
+            self.preview.image_encoded_bytes = Some(output_bytes);
+            self.preview.error = None;
+            self.preview.audio_error = None;
+        }
+        self.preview.playback_override = None;
+        self.preview.playback_raw_only = false;
+        self.preview.crop_edit_mode = false;
+        self.preview.compare_output = Some(CompareOutputState {
+            path: output_path,
+            bytes: output_bytes,
+            play_output: true,
+        });
+        self.preview.split_override = Some(true);
+        self.preview.split_ratio = 0.5;
+        self.preview.signature = 0;
+        self.show_preview_theater(window, cx);
+        cx.notify();
     }
 
     pub(super) fn open_source_in_theater(
@@ -1318,6 +1527,36 @@ impl TrialWorkspace {
         self.preview.audio_flush_req.store(true, Ordering::Relaxed);
         if self.preview.playing {
             self.preview.stream_settings_sig = 0; // seamlessly seek active stream
+            if let Some(cmp) = self.preview.compare_output.clone() {
+                let play_path = if cmp.play_output && cmp.path.is_file() {
+                    cmp.path
+                } else if let Some((_, path, _, _, _)) = self.selected_preview_row() {
+                    path
+                } else {
+                    return;
+                };
+                if let Some((_, _, info, _, kind)) = self.selected_preview_row()
+                    && kind != PreviewKind::Image
+                    && kind != PreviewKind::Pdf
+                    && play_path.is_file()
+                {
+                    let dur = self.preview.duration.max(info.duration).max(0.5);
+                    let stream_dim = if kind == PreviewKind::Audio { 0 } else { 1280 };
+                    self.start_playback_stream(
+                        play_path,
+                        Settings::new(Mode::Media),
+                        kind,
+                        info.has_audio,
+                        stream_dim,
+                        true,
+                        dur,
+                        window,
+                        cx,
+                    );
+                    cx.notify();
+                }
+                return;
+            }
             if let Some(ov) = self.preview.playback_override.clone() {
                 self.start_playback_stream(
                     ov.path,
@@ -1363,6 +1602,36 @@ impl TrialWorkspace {
             self.stop_playback_stream();
             self.preview.signature = 0; // refresh crisp paused frame at current timestamp
             cx.notify();
+            return;
+        }
+        if let Some(cmp) = self.preview.compare_output.clone() {
+            let play_path = if cmp.play_output && cmp.path.is_file() {
+                cmp.path
+            } else if let Some((_, path, _, _, _)) = self.selected_preview_row() {
+                path
+            } else {
+                return;
+            };
+            if let Some((_, _, info, _, kind)) = self.selected_preview_row()
+                && kind != PreviewKind::Image
+                && kind != PreviewKind::Pdf
+                && play_path.is_file()
+            {
+                let dur = self.preview.duration.max(info.duration).max(0.5);
+                let stream_dim = if kind == PreviewKind::Audio { 0 } else { 1280 };
+                self.start_playback_stream(
+                    play_path,
+                    Settings::new(Mode::Media),
+                    kind,
+                    info.has_audio,
+                    stream_dim,
+                    true,
+                    dur,
+                    window,
+                    cx,
+                );
+                cx.notify();
+            }
             return;
         }
         if let Some(ov) = self.preview.playback_override.clone() {
@@ -1557,6 +1826,176 @@ impl TrialWorkspace {
         }
     }
 
+    /// Screen-space `(img_x, img_y, disp_w, disp_h)` of the uncropped raw frame inside the stage.
+    fn preview_raw_image_screen_rect(&self, theater: bool) -> Option<(f32, f32, f32, f32)> {
+        let slot = usize::from(theater);
+        let bounds = self.preview.stage_bounds[slot].get();
+        let inner_w = (f32::from(bounds.size.width) - 2.0).max(1.0);
+        let inner_h = (f32::from(bounds.size.height) - 2.0).max(1.0);
+        if inner_w < 16.0 || inner_h < 16.0 {
+            return None;
+        }
+        let (rw, rh) = if self.preview.raw_size.0 > 0 && self.preview.raw_size.1 > 0 {
+            self.preview.raw_size
+        } else if self.preview.source_size.0 > 0 && self.preview.source_size.1 > 0 {
+            self.preview.source_size
+        } else {
+            return None;
+        };
+        let (disp_w, disp_h) = fit_size_in_box(rw, rh, inner_w, inner_h);
+        let img_x = f32::from(bounds.origin.x) + 1.0 + (inner_w - disp_w) * 0.5;
+        let img_y = f32::from(bounds.origin.y) + 1.0 + (inner_h - disp_h) * 0.5;
+        Some((img_x, img_y, disp_w, disp_h))
+    }
+
+    fn hit_test_crop_handle(&self, pos: Point<Pixels>, theater: bool) -> Option<CropDragHandle> {
+        let (img_x, img_y, disp_w, disp_h) = self.preview_raw_image_screen_rect(theater)?;
+        let (src_w, src_h) = self.preview.source_size;
+        if src_w < 16 || src_h < 16 || disp_w < 16.0 || disp_h < 16.0 {
+            return None;
+        }
+        let crop = self.current().crop;
+        let cl = img_x + (crop.left as f32 / src_w as f32) * disp_w;
+        let cr = img_x + disp_w - (crop.right as f32 / src_w as f32) * disp_w;
+        let ct = img_y + (crop.top as f32 / src_h as f32) * disp_h;
+        let cb = img_y + disp_h - (crop.bottom as f32 / src_h as f32) * disp_h;
+        let mx = f32::from(pos.x);
+        let my = f32::from(pos.y);
+        let corner_r = 14.0_f32;
+        let edge_r = 11.0_f32;
+
+        let near_l = (mx - cl).abs() <= corner_r;
+        let near_r = (mx - cr).abs() <= corner_r;
+        let near_t = (my - ct).abs() <= corner_r;
+        let near_b = (my - cb).abs() <= corner_r;
+
+        if near_l && near_t {
+            return Some(CropDragHandle::TopLeft);
+        }
+        if near_r && near_t {
+            return Some(CropDragHandle::TopRight);
+        }
+        if near_l && near_b {
+            return Some(CropDragHandle::BottomLeft);
+        }
+        if near_r && near_b {
+            return Some(CropDragHandle::BottomRight);
+        }
+        if (my - ct).abs() <= edge_r && mx >= cl - edge_r && mx <= cr + edge_r {
+            return Some(CropDragHandle::Top);
+        }
+        if (my - cb).abs() <= edge_r && mx >= cl - edge_r && mx <= cr + edge_r {
+            return Some(CropDragHandle::Bottom);
+        }
+        if (mx - cl).abs() <= edge_r && my >= ct - edge_r && my <= cb + edge_r {
+            return Some(CropDragHandle::Left);
+        }
+        if (mx - cr).abs() <= edge_r && my >= ct - edge_r && my <= cb + edge_r {
+            return Some(CropDragHandle::Right);
+        }
+        if mx > cl && mx < cr && my > ct && my < cb {
+            return Some(CropDragHandle::Move);
+        }
+        None
+    }
+
+    fn update_crop_from_pointer(
+        &mut self,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.preview.dragging_crop else {
+            return;
+        };
+        let Some((origin_pt, orig_crop)) = self.preview.crop_drag_origin else {
+            return;
+        };
+        let theater = self.preview_is_theater_open();
+        let Some((_, _, disp_w, disp_h)) = self.preview_raw_image_screen_rect(theater) else {
+            return;
+        };
+        let (src_w, src_h) = self.preview.source_size;
+        if src_w < 16 || src_h < 16 || disp_w < 16.0 || disp_h < 16.0 {
+            return;
+        }
+        let dx_src =
+            ((f32::from(pos.x) - f32::from(origin_pt.x)) / disp_w * src_w as f32).round() as i32;
+        let dy_src =
+            ((f32::from(pos.y) - f32::from(origin_pt.y)) / disp_h * src_h as f32).round() as i32;
+        let snap_even = |v: i32| -> u32 {
+            let clamped = v.clamp(0, 4096) as u32;
+            if self.mode == Mode::Media {
+                clamped & !1
+            } else {
+                clamped
+            }
+        };
+        let min_span = 16i32;
+        let mut next = orig_crop;
+        match handle {
+            CropDragHandle::Left => {
+                let max_l = (src_w as i32 - orig_crop.right as i32 - min_span).max(0);
+                next.left = snap_even((orig_crop.left as i32 + dx_src).clamp(0, max_l));
+            }
+            CropDragHandle::Right => {
+                let max_r = (src_w as i32 - orig_crop.left as i32 - min_span).max(0);
+                next.right = snap_even((orig_crop.right as i32 - dx_src).clamp(0, max_r));
+            }
+            CropDragHandle::Top => {
+                let max_t = (src_h as i32 - orig_crop.bottom as i32 - min_span).max(0);
+                next.top = snap_even((orig_crop.top as i32 + dy_src).clamp(0, max_t));
+            }
+            CropDragHandle::Bottom => {
+                let max_b = (src_h as i32 - orig_crop.top as i32 - min_span).max(0);
+                next.bottom = snap_even((orig_crop.bottom as i32 - dy_src).clamp(0, max_b));
+            }
+            CropDragHandle::TopLeft => {
+                let max_l = (src_w as i32 - orig_crop.right as i32 - min_span).max(0);
+                let max_t = (src_h as i32 - orig_crop.bottom as i32 - min_span).max(0);
+                next.left = snap_even((orig_crop.left as i32 + dx_src).clamp(0, max_l));
+                next.top = snap_even((orig_crop.top as i32 + dy_src).clamp(0, max_t));
+            }
+            CropDragHandle::TopRight => {
+                let max_r = (src_w as i32 - orig_crop.left as i32 - min_span).max(0);
+                let max_t = (src_h as i32 - orig_crop.bottom as i32 - min_span).max(0);
+                next.right = snap_even((orig_crop.right as i32 - dx_src).clamp(0, max_r));
+                next.top = snap_even((orig_crop.top as i32 + dy_src).clamp(0, max_t));
+            }
+            CropDragHandle::BottomLeft => {
+                let max_l = (src_w as i32 - orig_crop.right as i32 - min_span).max(0);
+                let max_b = (src_h as i32 - orig_crop.top as i32 - min_span).max(0);
+                next.left = snap_even((orig_crop.left as i32 + dx_src).clamp(0, max_l));
+                next.bottom = snap_even((orig_crop.bottom as i32 - dy_src).clamp(0, max_b));
+            }
+            CropDragHandle::BottomRight => {
+                let max_r = (src_w as i32 - orig_crop.left as i32 - min_span).max(0);
+                let max_b = (src_h as i32 - orig_crop.top as i32 - min_span).max(0);
+                next.right = snap_even((orig_crop.right as i32 - dx_src).clamp(0, max_r));
+                next.bottom = snap_even((orig_crop.bottom as i32 - dy_src).clamp(0, max_b));
+            }
+            CropDragHandle::Move => {
+                let box_w = src_w.saturating_sub(orig_crop.left + orig_crop.right);
+                let box_h = src_h.saturating_sub(orig_crop.top + orig_crop.bottom);
+                let min_l = src_w.saturating_sub(box_w + 4096) as i32;
+                let max_l = src_w.saturating_sub(box_w).min(4096) as i32;
+                let min_t = src_h.saturating_sub(box_h + 4096) as i32;
+                let max_t = src_h.saturating_sub(box_h).min(4096) as i32;
+                let new_l = snap_even((orig_crop.left as i32 + dx_src).clamp(min_l, max_l));
+                let new_t = snap_even((orig_crop.top as i32 + dy_src).clamp(min_t, max_t));
+                next.left = new_l;
+                next.right = src_w.saturating_sub(box_w + new_l).min(4096);
+                next.top = new_t;
+                next.bottom = src_h.saturating_sub(box_h + new_t).min(4096);
+            }
+        }
+        if self.current().crop != next {
+            self.current_mut().crop = next;
+            self.load_editor(window, cx);
+            cx.notify();
+        }
+    }
+
     fn update_timeline_from_pointer(
         &mut self,
         x: Pixels,
@@ -1598,6 +2037,25 @@ impl TrialWorkspace {
                 };
                 self.preview.timestamp = clamped;
                 self.load_editor(window, cx);
+            }
+            ScrubTarget::TrimRange => {
+                if let Some((anchor_t, orig_start, orig_end)) = self.preview.trim_range_drag {
+                    let span = (orig_end - orig_start).max(0.2);
+                    let delta = t - anchor_t;
+                    let new_start = ((orig_start + delta).clamp(0.0, (dur - span).max(0.0)) * 10.0)
+                        .round()
+                        / 10.0;
+                    let new_end = ((new_start + span).min(dur) * 10.0).round() / 10.0;
+                    let cur = self.current_mut();
+                    cur.trim_start = new_start;
+                    cur.trim_end = if (dur - new_end).abs() < 0.15 {
+                        None
+                    } else {
+                        Some(new_end)
+                    };
+                    self.preview.timestamp = new_start;
+                    self.load_editor(window, cx);
+                }
             }
         }
         cx.notify();
@@ -2029,7 +2487,79 @@ impl TrialWorkspace {
                     .items_center()
                     .gap(Space::TIGHT)
                     .when(self.preview.expanded || theater, |bar| {
-                        bar.when(!is_audio && !is_pdf, |el| {
+                        let crop_mode_on = self.preview.crop_edit_mode;
+                        let safe_frame_on = self.preview.safe_frame;
+                        let compare_state = self.preview.compare_output.clone();
+                        bar.when_some(compare_state, |el, cmp| {
+                            let play_out = cmp.play_output;
+                            el.when(!is_image && !is_pdf, |row| {
+                                row.child(
+                                    ui_button::compact_pair_track(cx)
+                                        .child(
+                                            ui_button::compact_pair_item(
+                                                "trial-compare-play-orig",
+                                                !play_out,
+                                                self.text("播原片", "Play Orig"),
+                                                window,
+                                                cx,
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if let Some(c) =
+                                                    this.preview.compare_output.as_mut()
+                                                    && c.play_output
+                                                {
+                                                    c.play_output = false;
+                                                    if this.preview.playing {
+                                                        this.stop_playback_stream();
+                                                        this.toggle_preview_playback(window, cx);
+                                                    } else {
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            })),
+                                        )
+                                        .child(
+                                            ui_button::compact_pair_item(
+                                                "trial-compare-play-out",
+                                                play_out,
+                                                self.text("播成品", "Play Out"),
+                                                window,
+                                                cx,
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if let Some(c) =
+                                                    this.preview.compare_output.as_mut()
+                                                    && !c.play_output
+                                                {
+                                                    c.play_output = true;
+                                                    if this.preview.playing {
+                                                        this.stop_playback_stream();
+                                                        this.toggle_preview_playback(window, cx);
+                                                    } else {
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            })),
+                                        ),
+                                )
+                            })
+                            .child(
+                                ui_button::compact_action(
+                                    "trial-compare-exit",
+                                    Treatment::Secondary,
+                                    cx,
+                                )
+                                .caption()
+                                .label(self.text("退出对比", "Exit compare"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stop_playback_stream();
+                                    this.preview.compare_output = None;
+                                    this.preview.signature = 0;
+                                    cx.notify();
+                                })),
+                            )
+                        })
+                        .when(!is_audio && !is_pdf, |el| {
                             el.child(
                                 ui_button::compact_switch(
                                     if theater {
@@ -2037,13 +2567,52 @@ impl TrialWorkspace {
                                     } else {
                                         "trial-preview-split"
                                     },
-                                    split_on,
+                                    split_on && !crop_mode_on,
                                     self.text("分屏对比", "Split"),
                                     window,
                                     cx,
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.preview.crop_edit_mode = false;
                                     this.preview.split_override = Some(!split_on);
+                                    cx.notify();
+                                })),
+                            )
+                            .when(self.preview.compare_output.is_none(), |el| {
+                                el.child(
+                                    ui_button::compact_switch(
+                                        if theater {
+                                            "trial-preview-crop-mode-modal"
+                                        } else {
+                                            "trial-preview-crop-mode"
+                                        },
+                                        crop_mode_on,
+                                        self.text("裁切框", "Crop"),
+                                        window,
+                                        cx,
+                                    )
+                                    .disabled(self.busy() || s.stream_copy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.preview.crop_edit_mode = !crop_mode_on;
+                                        this.preview.dragging_crop = None;
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .child(
+                                ui_button::compact_switch(
+                                    if theater {
+                                        "trial-preview-safe-frame-modal"
+                                    } else {
+                                        "trial-preview-safe-frame"
+                                    },
+                                    safe_frame_on,
+                                    self.text("安全框", "Safe"),
+                                    window,
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.preview.safe_frame = !safe_frame_on;
                                     cx.notify();
                                 })),
                             )
@@ -2489,7 +3058,60 @@ impl TrialWorkspace {
                     );
                 }
             } else {
-                if split_on {
+                let crop_editing = self.preview.crop_edit_mode
+                    && !is_pdf
+                    && self.preview.compare_output.is_none()
+                    && self.preview.source_size.0 >= 16
+                    && self.preview.source_size.1 >= 16;
+                let effective_split = split_on && !crop_editing;
+
+                if crop_editing {
+                    stage = stage
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                if let Some(handle) =
+                                    this.hit_test_crop_handle(ev.position, theater)
+                                {
+                                    this.preview.dragging_crop = Some(handle);
+                                    this.preview.crop_drag_origin =
+                                        Some((ev.position, this.current().crop));
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                            if this.preview.dragging_crop.is_some() {
+                                if ev.pressed_button != Some(MouseButton::Left) {
+                                    this.preview.dragging_crop = None;
+                                    this.preview.crop_drag_origin = None;
+                                } else {
+                                    this.update_crop_from_pointer(ev.position, window, cx);
+                                }
+                            }
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                if this.preview.dragging_crop.take().is_some() {
+                                    this.preview.crop_drag_origin = None;
+                                    this.preview.signature = 0;
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                if this.preview.dragging_crop.take().is_some() {
+                                    this.preview.crop_drag_origin = None;
+                                    this.preview.signature = 0;
+                                    cx.notify();
+                                }
+                            }),
+                        );
+                } else if effective_split {
                     stage = stage
                         .on_mouse_down(
                             MouseButton::Left,
@@ -2527,8 +3149,22 @@ impl TrialWorkspace {
                         );
                 }
 
-                if let Some(filtered) = self.preview.filtered_image.clone() {
-                    let zoom_mult = if is_image && self.preview.image_zoom {
+                let base_img_opt = if crop_editing {
+                    self.preview
+                        .raw_image
+                        .clone()
+                        .or_else(|| self.preview.filtered_image.clone())
+                } else {
+                    self.preview.filtered_image.clone()
+                };
+                let base_img_size = if crop_editing && self.preview.raw_size.0 > 0 {
+                    self.preview.raw_size
+                } else {
+                    self.preview.filtered_size
+                };
+
+                if let Some(filtered) = base_img_opt {
+                    let zoom_mult = if is_image && self.preview.image_zoom && !crop_editing {
                         2.0
                     } else {
                         1.0
@@ -2536,12 +3172,8 @@ impl TrialWorkspace {
                     // Explicitly compute aspect-preserving contain dimensions instead of relying on
                     // GPUI's `img().size_full()`, whose auto-injected `style.aspect_ratio` inflates
                     // layout height in flex/block boxes and clips the bottom of wide/tall videos.
-                    let (base_flt_w, base_flt_h) = fit_size_in_box(
-                        self.preview.filtered_size.0,
-                        self.preview.filtered_size.1,
-                        inner_w,
-                        inner_h,
-                    );
+                    let (base_flt_w, base_flt_h) =
+                        fit_size_in_box(base_img_size.0, base_img_size.1, inner_w, inner_h);
                     let flt_w = (base_flt_w * zoom_mult).round();
                     let flt_h = (base_flt_h * zoom_mult).round();
                     let flt_touches_corners = flt_w >= inner_w - 2. && flt_h >= inner_h - 2.;
@@ -2568,7 +3200,7 @@ impl TrialWorkspace {
                                     .object_fit(ObjectFit::Fill),
                             ),
                     );
-                    if split_on && let Some(raw) = self.preview.raw_image.clone() {
+                    if effective_split && let Some(raw) = self.preview.raw_image.clone() {
                         let (base_raw_w, base_raw_h) = fit_size_in_box(
                             self.preview.raw_size.0,
                             self.preview.raw_size.1,
@@ -2578,7 +3210,20 @@ impl TrialWorkspace {
                         let raw_w = (base_raw_w * zoom_mult).round();
                         let raw_h = (base_raw_h * zoom_mult).round();
                         let raw_touches_corners = raw_w >= inner_w - 2. && raw_h >= inner_h - 2.;
-                        let right_label = if is_image {
+                        let right_label = if let Some(cmp) = &self.preview.compare_output {
+                            let pct = if info.bytes > 0 {
+                                let d = (cmp.bytes as f64 - info.bytes as f64) / info.bytes as f64
+                                    * 100.0;
+                                format!(" ({d:+.0}%)")
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "{} {}{pct}",
+                                self.text("成品", "Output"),
+                                crate::workspace::view::file_size(cmp.bytes)
+                            )
+                        } else if is_image {
                             format!(
                                 "{} {}",
                                 self.text("编码后", "Encoded"),
@@ -2586,6 +3231,22 @@ impl TrialWorkspace {
                             )
                         } else {
                             self.text("效果", "Preview").to_owned()
+                        };
+                        let left_label = if self.preview.compare_output.is_some() && info.bytes > 0
+                        {
+                            format!(
+                                "{} {}",
+                                if is_image {
+                                    self.text("原图", "Original")
+                                } else {
+                                    self.text("原片", "Original")
+                                },
+                                crate::workspace::view::file_size(info.bytes)
+                            )
+                        } else if is_image {
+                            self.text("原图", "Original").to_owned()
+                        } else {
+                            self.text("原片", "Original").to_owned()
                         };
                         stage = stage
                             .child(
@@ -2662,11 +3323,7 @@ impl TrialWorkspace {
                                     .bg(gpui_kit::black().opacity(0.6))
                                     .text_color(white())
                                     .caption()
-                                    .child(if is_image {
-                                        self.text("原图", "Original")
-                                    } else {
-                                        self.text("原片", "Original")
-                                    }),
+                                    .child(left_label),
                             )
                             .child(
                                 div()
@@ -2681,6 +3338,208 @@ impl TrialWorkspace {
                                     .caption()
                                     .child(right_label),
                             );
+                    }
+
+                    // Interactive visual crop overlay (GPU quads: scrim + crop frame + 8 drag handles)
+                    if crop_editing {
+                        let crop = s.crop;
+                        let (src_w, src_h) = self.preview.source_size;
+                        let primary_c = cx.theme().primary;
+                        let crop_canvas = canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let iw = (f32::from(bounds.size.width) - 2.0).max(1.0);
+                                let ih = (f32::from(bounds.size.height) - 2.0).max(1.0);
+                                let ix = f32::from(bounds.origin.x) + 1.0 + (iw - flt_w) * 0.5;
+                                let iy = f32::from(bounds.origin.y) + 1.0 + (ih - flt_h) * 0.5;
+                                let cl = ix + (crop.left as f32 / src_w as f32) * flt_w;
+                                let cr = ix + flt_w - (crop.right as f32 / src_w as f32) * flt_w;
+                                let ct = iy + (crop.top as f32 / src_h as f32) * flt_h;
+                                let cb = iy + flt_h - (crop.bottom as f32 / src_h as f32) * flt_h;
+                                let cw = (cr - cl).max(2.0);
+                                let ch = (cb - ct).max(2.0);
+                                let scrim = gpui_kit::black().opacity(0.56);
+                                // 4 darkened cropped-out regions around the active frame
+                                if ct > iy {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(gpui_kit::px(ix), gpui_kit::px(iy)),
+                                            size(gpui_kit::px(flt_w), gpui_kit::px(ct - iy)),
+                                        ),
+                                        scrim,
+                                    ));
+                                }
+                                if cb < iy + flt_h {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(gpui_kit::px(ix), gpui_kit::px(cb)),
+                                            size(
+                                                gpui_kit::px(flt_w),
+                                                gpui_kit::px((iy + flt_h - cb).max(0.0)),
+                                            ),
+                                        ),
+                                        scrim,
+                                    ));
+                                }
+                                if cl > ix {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(gpui_kit::px(ix), gpui_kit::px(ct)),
+                                            size(gpui_kit::px(cl - ix), gpui_kit::px(ch)),
+                                        ),
+                                        scrim,
+                                    ));
+                                }
+                                if cr < ix + flt_w {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(gpui_kit::px(cr), gpui_kit::px(ct)),
+                                            size(
+                                                gpui_kit::px((ix + flt_w - cr).max(0.0)),
+                                                gpui_kit::px(ch),
+                                            ),
+                                        ),
+                                        scrim,
+                                    ));
+                                }
+                                // Crisp crop rectangle border + rule-of-thirds guides inside
+                                window.paint_quad(quad(
+                                    Bounds::new(
+                                        point(gpui_kit::px(cl), gpui_kit::px(ct)),
+                                        size(gpui_kit::px(cw), gpui_kit::px(ch)),
+                                    ),
+                                    gpui_kit::px(0.),
+                                    transparent_black(),
+                                    gpui_kit::px(2.),
+                                    primary_c,
+                                    Default::default(),
+                                ));
+                                let grid_c = white().opacity(0.28);
+                                for k in [1.0_f32 / 3.0, 2.0 / 3.0] {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(gpui_kit::px(cl + cw * k), gpui_kit::px(ct)),
+                                            size(gpui_kit::px(1.), gpui_kit::px(ch)),
+                                        ),
+                                        grid_c,
+                                    ));
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(gpui_kit::px(cl), gpui_kit::px(ct + ch * k)),
+                                            size(gpui_kit::px(cw), gpui_kit::px(1.)),
+                                        ),
+                                        grid_c,
+                                    ));
+                                }
+                                // 4 edge drag bars + 4 corner squares
+                                let bar_fill = white();
+                                for (bx, by, bw, bh) in [
+                                    (cl + cw * 0.5 - 14.0, ct - 2.5, 28.0, 5.0),
+                                    (cl + cw * 0.5 - 14.0, cb - 2.5, 28.0, 5.0),
+                                    (cl - 2.5, ct + ch * 0.5 - 14.0, 5.0, 28.0),
+                                    (cr - 2.5, ct + ch * 0.5 - 14.0, 5.0, 28.0),
+                                    (cl - 4.0, ct - 4.0, 9.0, 9.0),
+                                    (cr - 5.0, ct - 4.0, 9.0, 9.0),
+                                    (cl - 4.0, cb - 5.0, 9.0, 9.0),
+                                    (cr - 5.0, cb - 5.0, 9.0, 9.0),
+                                ] {
+                                    window.paint_quad(quad(
+                                        Bounds::new(
+                                            point(gpui_kit::px(bx), gpui_kit::px(by)),
+                                            size(gpui_kit::px(bw), gpui_kit::px(bh)),
+                                        ),
+                                        gpui_kit::px(2.),
+                                        bar_fill,
+                                        gpui_kit::px(1.),
+                                        primary_c,
+                                        Default::default(),
+                                    ));
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0();
+                        stage = stage.child(crop_canvas);
+                    }
+
+                    // Safe Frame overlay (90% Action Safe + 80% Title Safe + 3×3 grid, GPU quads)
+                    if self.preview.safe_frame && !crop_editing {
+                        let safe_canvas = canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let iw = (f32::from(bounds.size.width) - 2.0).max(1.0);
+                                let ih = (f32::from(bounds.size.height) - 2.0).max(1.0);
+                                let ix = f32::from(bounds.origin.x) + 1.0 + (iw - flt_w) * 0.5;
+                                let iy = f32::from(bounds.origin.y) + 1.0 + (ih - flt_h) * 0.5;
+                                // 90% Action Safe
+                                let ax = ix + flt_w * 0.05;
+                                let ay = iy + flt_h * 0.05;
+                                window.paint_quad(quad(
+                                    Bounds::new(
+                                        point(gpui_kit::px(ax), gpui_kit::px(ay)),
+                                        size(
+                                            gpui_kit::px(flt_w * 0.90),
+                                            gpui_kit::px(flt_h * 0.90),
+                                        ),
+                                    ),
+                                    gpui_kit::px(0.),
+                                    transparent_black(),
+                                    gpui_kit::px(1.),
+                                    white().opacity(0.48),
+                                    Default::default(),
+                                ));
+                                // 80% Title Safe
+                                let tx = ix + flt_w * 0.10;
+                                let ty = iy + flt_h * 0.10;
+                                window.paint_quad(quad(
+                                    Bounds::new(
+                                        point(gpui_kit::px(tx), gpui_kit::px(ty)),
+                                        size(
+                                            gpui_kit::px(flt_w * 0.80),
+                                            gpui_kit::px(flt_h * 0.80),
+                                        ),
+                                    ),
+                                    gpui_kit::px(0.),
+                                    transparent_black(),
+                                    gpui_kit::px(1.),
+                                    gpui_kit::Hsla::from(gpui_kit::rgb(0xfbbf24)).opacity(0.62),
+                                    Default::default(),
+                                ));
+                                // Subtle 3x3 rule-of-thirds hairlines
+                                let grid = white().opacity(0.18);
+                                for k in [1.0_f32 / 3.0, 2.0 / 3.0] {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(gpui_kit::px(ix + flt_w * k), gpui_kit::px(iy)),
+                                            size(gpui_kit::px(1.), gpui_kit::px(flt_h)),
+                                        ),
+                                        grid,
+                                    ));
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(gpui_kit::px(ix), gpui_kit::px(iy + flt_h * k)),
+                                            size(gpui_kit::px(flt_w), gpui_kit::px(1.)),
+                                        ),
+                                        grid,
+                                    ));
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0();
+                        stage = stage.child(safe_canvas).child(
+                            div()
+                                .absolute()
+                                .bottom(Space::TIGHT)
+                                .right(Space::TIGHT)
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(gpui_kit::black().opacity(0.58))
+                                .text_size(px(10.))
+                                .text_color(white().opacity(0.85))
+                                .child("90% Action · 80% Title"),
+                        );
                     }
                 } else {
                     let msg = if let Some(err) = &self.preview.error {
@@ -2709,12 +3568,108 @@ impl TrialWorkspace {
                 }
             }
 
+            let crop_toolbar = (self.preview.crop_edit_mode
+                && !is_audio
+                && !is_pdf
+                && self.preview.compare_output.is_none()
+                && self.preview.source_size.0 >= 16
+                && self.preview.source_size.1 >= 16)
+                .then(|| {
+                    let crop = s.crop;
+                    let (src_w, src_h) = self.preview.source_size;
+                    let out_w = src_w.saturating_sub(crop.left + crop.right);
+                    let out_h = src_h.saturating_sub(crop.top + crop.bottom);
+                    div()
+                        .w_full()
+                        .px(Space::CONTROL)
+                        .py(px(4.))
+                        .rounded(Radius::CONTROL)
+                        .bg(cx.theme().primary.opacity(if dark { 0.14 } else { 0.08 }))
+                        .border_1()
+                        .border_color(cx.theme().primary.opacity(0.32))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(Space::TIGHT)
+                        .child(
+                            div()
+                                .caption()
+                                .text_color(if dark {
+                                    cx.theme().sidebar_primary_foreground
+                                } else {
+                                    cx.theme().primary
+                                })
+                                .truncate()
+                                .child(if self.english {
+                                    format!(
+                                        "Drag edges to crop · Out {out_w}×{out_h} (T{} B{} L{} R{})",
+                                        crop.top, crop.bottom, crop.left, crop.right
+                                    )
+                                } else {
+                                    format!(
+                                        "拖拽四边手柄调整裁切 · 输出 {out_w}×{out_h} (上{} 下{} 左{} 右{})",
+                                        crop.top, crop.bottom, crop.left, crop.right
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .flex_none()
+                                .when(!crop.is_empty(), |r| {
+                                    r.child(
+                                        ui_button::compact_action(
+                                            if theater {
+                                                "trial-stage-crop-reset-modal"
+                                            } else {
+                                                "trial-stage-crop-reset"
+                                            },
+                                            Treatment::Secondary,
+                                            cx,
+                                        )
+                                        .h(px(22.))
+                                        .px(px(7.))
+                                        .caption()
+                                        .label(self.text("重置", "Reset"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.current_mut().crop = core::Crop::default();
+                                            this.load_editor(window, cx);
+                                            cx.notify();
+                                        })),
+                                    )
+                                })
+                                .child(
+                                    ui_button::compact_action(
+                                        if theater {
+                                            "trial-stage-crop-done-modal"
+                                        } else {
+                                            "trial-stage-crop-done"
+                                        },
+                                        Treatment::Primary,
+                                        cx,
+                                    )
+                                    .h(px(22.))
+                                    .px(px(8.))
+                                    .caption()
+                                    .label(self.text("完成", "Done"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preview.crop_edit_mode = false;
+                                        this.preview.signature = 0;
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                });
+
             let mut body_inner = div()
                 .flex()
                 .flex_col()
                 .gap(Space::CONTROL)
                 .min_w_0()
                 .opacity(body_opacity)
+                .children(crop_toolbar)
                 .child(stage);
 
             if has_timeline {
@@ -2766,13 +3721,19 @@ impl TrialWorkspace {
                             let in_f = (cur.trim_start / d).clamp(0., 1.) as f32;
                             let out_f = (cur.trim_end.unwrap_or(d) / d).clamp(0., 1.) as f32;
                             // Top lane grabs the circular playhead cleanly even when stacked at 0.0s;
-                            // lower track lane grabs In/Out trim brackets when clicking near them.
+                            // lower track lane grabs In/Out trim brackets or slides the trimmed interval.
+                            let has_active_trim = cur.trim_start > 0.05 || cur.trim_end.is_some();
                             let target = if rel_y < 14. {
                                 ScrubTarget::Playhead
-                            } else if rel >= in_f - 0.036 && rel <= in_f + 0.016 {
+                            } else if rel >= in_f - 0.042 && rel <= in_f + 0.020 {
                                 ScrubTarget::TrimStart
-                            } else if rel >= out_f - 0.016 && rel <= out_f + 0.036 {
+                            } else if rel >= out_f - 0.020 && rel <= out_f + 0.042 {
                                 ScrubTarget::TrimEnd
+                            } else if has_active_trim && rel > in_f + 0.020 && rel < out_f - 0.020 {
+                                let anchor = (rel as f64 * d * 10.0).round() / 10.0;
+                                this.preview.trim_range_drag =
+                                    Some((anchor, cur.trim_start, cur.trim_end.unwrap_or(d)));
+                                ScrubTarget::TrimRange
                             } else {
                                 ScrubTarget::Playhead
                             };
@@ -2784,6 +3745,7 @@ impl TrialWorkspace {
                         if let Some(target) = this.preview.dragging_timeline {
                             if ev.pressed_button != Some(MouseButton::Left) {
                                 this.preview.dragging_timeline = None;
+                                this.preview.trim_range_drag = None;
                             } else {
                                 this.update_timeline_from_pointer(
                                     ev.position.x,
@@ -2798,6 +3760,7 @@ impl TrialWorkspace {
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseUpEvent, _, cx| {
                             this.preview.dragging_timeline = None;
+                            this.preview.trim_range_drag = None;
                             cx.notify();
                         }),
                     )
@@ -2806,6 +3769,7 @@ impl TrialWorkspace {
                         cx.listener(|this, _: &MouseUpEvent, _, cx| {
                             if this.preview.dragging_timeline.is_some() {
                                 this.preview.dragging_timeline = None;
+                                this.preview.trim_range_drag = None;
                                 cx.notify();
                             }
                         }),
@@ -3139,7 +4103,53 @@ impl TrialWorkspace {
                                         format_timecode(self.preview.timestamp),
                                         format_timecode(dur)
                                     )),
-                            ),
+                            )
+                            .when(has_trim || (s.speed - 1.0).abs() > 0.005, |el| {
+                                let raw_span = (s.trim_end.unwrap_or(dur) - s.trim_start).max(0.0);
+                                let eff_span = if (s.speed - 1.0).abs() > 0.005 {
+                                    raw_span / s.speed.clamp(0.25, 4.0)
+                                } else {
+                                    raw_span
+                                };
+                                let span_label = if (s.speed - 1.0).abs() > 0.005 {
+                                    if self.english {
+                                        format!(
+                                            "Span {} → {}",
+                                            format_timecode(raw_span),
+                                            format_timecode(eff_span)
+                                        )
+                                    } else {
+                                        format!(
+                                            "选段 {} → {}",
+                                            format_timecode(raw_span),
+                                            format_timecode(eff_span)
+                                        )
+                                    }
+                                } else if self.english {
+                                    format!("Span {}", format_timecode(raw_span))
+                                } else {
+                                    format!("选段 {}", format_timecode(raw_span))
+                                };
+                                el.child(
+                                    div()
+                                        .caption()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(cx.theme().primary.opacity(if dark {
+                                            0.20
+                                        } else {
+                                            0.12
+                                        }))
+                                        .text_color(if dark {
+                                            cx.theme().sidebar_primary_foreground
+                                        } else {
+                                            cx.theme().primary
+                                        })
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .child(span_label),
+                                )
+                            }),
                     )
                     .child(
                         div()

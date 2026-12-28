@@ -2505,6 +2505,15 @@ impl TrialWorkspace {
                             if this.ai_assistant.renaming_session_id.is_some() {
                                 this.cancel_rename_ai_session(cx);
                                 cx.stop_propagation();
+                            } else if this.ai_assistant.renaming_group_id.is_some() {
+                                this.cancel_rename_ai_group(cx);
+                                cx.stop_propagation();
+                            } else if this.ai_assistant.moving_session_id.is_some() {
+                                this.close_ai_move_session_menu(cx);
+                                cx.stop_propagation();
+                            } else if this.ai_assistant.editing_user_msg_id.is_some() {
+                                this.cancel_edit_ai_user_message(cx);
+                                cx.stop_propagation();
                             } else if this.ai_assistant.picker_open {
                                 this.close_ai_path_picker(cx);
                                 cx.stop_propagation();
@@ -2595,6 +2604,12 @@ impl TrialWorkspace {
                         }
                         if this.ai_assistant.renaming_session_id.is_some() {
                             this.cancel_rename_ai_session(cx);
+                        } else if this.ai_assistant.renaming_group_id.is_some() {
+                            this.cancel_rename_ai_group(cx);
+                        } else if this.ai_assistant.moving_session_id.is_some() {
+                            this.close_ai_move_session_menu(cx);
+                        } else if this.ai_assistant.editing_user_msg_id.is_some() {
+                            this.cancel_edit_ai_user_message(cx);
                         } else if this.ai_assistant.picker_open {
                             this.close_ai_path_picker(cx);
                         } else if this.ai_assistant.agent_menu_open {
