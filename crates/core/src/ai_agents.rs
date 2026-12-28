@@ -375,23 +375,23 @@ pub fn find_mcp_server_executable(hint: Option<&Path>) -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_file())
     {
-        return Some(p);
+        return Some(crate::strip_windows_verbatim(&p));
     }
     let bin_name = format!("ffcraft-mcp{}", std::env::consts::EXE_SUFFIX);
     if let Some(base) = hint {
         let candidate = base.with_file_name(&bin_name);
         if candidate.is_file() {
-            return Some(candidate);
+            return Some(crate::strip_windows_verbatim(&candidate));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         let candidate = exe.with_file_name(&bin_name);
         if candidate.is_file() {
-            return Some(candidate);
+            return Some(crate::strip_windows_verbatim(&candidate));
         }
     }
     let dirs = candidate_bin_dirs();
-    find_executable(&["ffcraft-mcp"], &dirs)
+    find_executable(&["ffcraft-mcp"], &dirs).map(|p| crate::strip_windows_verbatim(&p))
 }
 
 /// Write a standalone MCP server JSON bridge config inside FFCraft's app data dir
@@ -423,14 +423,7 @@ pub fn write_mcp_bridge_config(mcp_exe: &Path) -> Result<PathBuf> {
 }
 
 fn clean_display_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        stripped.to_owned()
-    } else {
-        raw.into_owned()
-    }
+    crate::display_path(path)
 }
 
 pub fn build_media_agent_prompt(ctx: &AiMediaTaskContext) -> String {

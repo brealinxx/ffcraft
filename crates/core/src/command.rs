@@ -577,8 +577,15 @@ pub fn command_preview(program: &Path, args: &[OsString]) -> String {
     let command = std::iter::once(program.as_os_str())
         .chain(args.iter().map(|s| s.as_os_str()))
         .map(|s| {
-            let s = s.to_string_lossy();
-            let s = if s == "-y" { "-n" } else { &s };
+            let raw = s.to_string_lossy();
+            let cleaned = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                std::borrow::Cow::Owned(format!(r"\\{unc}"))
+            } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                std::borrow::Cow::Borrowed(stripped)
+            } else {
+                raw
+            };
+            let s = if cleaned == "-y" { "-n" } else { &cleaned };
             if cfg!(windows) {
                 format!("'{}'", s.replace('\'', "''"))
             } else {
@@ -613,9 +620,9 @@ pub fn fft_arguments(
         let p = &settings.pdf;
         args.push("pdf".into());
         args.push(p.action.as_str().into());
-        args.push(input.as_os_str().to_owned());
+        args.push(crate::display_path(input).into());
         if let Some(dir) = output_dir {
-            push_flag(&mut args, "--out-dir", dir.display().to_string());
+            push_flag(&mut args, "--out-dir", crate::display_path(dir));
         }
         match p.action {
             crate::PdfAction::Compress => {
@@ -719,11 +726,11 @@ pub fn fft_arguments(
     }
 
     args.push("convert".into());
-    args.push(input.as_os_str().to_owned());
+    args.push(crate::display_path(input).into());
     push_flag(&mut args, "--format", settings.format.extension().into());
 
     if let Some(dir) = output_dir {
-        push_flag(&mut args, "--out-dir", dir.display().to_string());
+        push_flag(&mut args, "--out-dir", crate::display_path(dir));
     }
     let default_pattern = crate::OutputOptions::default().pattern;
     if !output_pattern.trim().is_empty() && output_pattern != default_pattern {
@@ -1217,6 +1224,7 @@ mod tests {
         let info = MediaInfo::default();
         for fmt in [
             Format::Avif,
+            Format::Jxr,
             Format::Ico,
             Format::Icns,
             Format::Bmp,

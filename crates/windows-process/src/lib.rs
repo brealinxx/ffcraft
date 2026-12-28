@@ -1,8 +1,10 @@
 //! Narrow safe API for suspended spawn, Job ownership, and whole-tree cleanup.
 //! No completion port: parent exit and Job ActiveProcesses=0 are separate facts.
 #![cfg(windows)]
+mod tray;
 mod user_path;
 mod wasapi;
+mod wic;
 use std::{
     io,
     mem::{size_of, zeroed},
@@ -15,8 +17,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+pub use tray::{SystemTray, TrayAction};
 pub use user_path::add_cli_to_user_path;
-pub use wasapi::WasapiPlayer;
+pub use wasapi::{WasapiClock, WasapiPlayer};
+pub use wic::{WicDecodedImage, decode_wic_image_rgba, encode_wic_jxr_rgba};
 use windows_sys::Win32::{
     Foundation::{ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE},
     System::{

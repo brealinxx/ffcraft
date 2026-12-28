@@ -104,7 +104,11 @@ impl SettingsPanel {
                 cx,
                 |this, scale, _, cx| this.save_options(|o| o.scale = scale, cx),
             ))
-            .child(div().body_text().child(label))
+            .child(
+                div()
+                    .body_text()
+                    .child(selectable_text("settings-font-label-hint", label)),
+            )
             .child(
                 div()
                     .flex()
@@ -229,20 +233,26 @@ impl SettingsPanel {
                             div()
                                 .caption()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(if self.english {
-                                    format!("{ai_session_count} chats · {ai_msg_count} messages")
-                                } else {
-                                    format!("{ai_session_count} 个对话 · {ai_msg_count} 条消息")
-                                }),
+                                .child(selectable_text(
+                                    "settings-ai-ret-count",
+                                    if self.english {
+                                        format!("{ai_session_count} chats · {ai_msg_count} messages")
+                                    } else {
+                                        format!("{ai_session_count} 个对话 · {ai_msg_count} 条消息")
+                                    },
+                                )),
                         ),
                 )
                 .child(
                     div()
                         .caption()
                         .text_color(cx.theme().muted_foreground)
-                        .child(self.label(
-                            "超出保留周期的历史对话会自动清理（已置顶的对话不受影响）。",
-                            "Unpinned FFCraft AI conversations older than this period are automatically pruned.",
+                        .child(selectable_text(
+                            "settings-ai-ret-desc",
+                            self.label(
+                                "超出保留周期的历史对话会自动清理（已置顶的对话不受影响）。",
+                                "Unpinned FFCraft AI conversations older than this period are automatically pruned.",
+                            ),
                         )),
                 )
                 .child(self.draggable_segments(
@@ -420,9 +430,12 @@ impl SettingsPanel {
                     div()
                         .caption()
                         .text_color(cx.theme().muted_foreground)
-                        .child(self.label(
-                            "无需开放终端 Shell 权限，即可让 Claude Desktop、Cursor、Windsurf、Codex、Cherry Studio 等 AI 客户端通过自然语言调用本机媒体引擎：支持智能压缩、横竖屏比例转换与模糊背景、字幕烧录/封装/提取、文字与图片水印、局部打码、多段剪辑/拼接/分段/倒放/分屏对比、多图幻灯片、缩略图拼图、人声优化与静音检测，并可一键推送至桌面窗口实时对比预览。",
-                            "Let Claude Desktop, Cursor, Windsurf, Codex, and Cherry Studio run local media workflows in plain language without shell access: smart compression, aspect-ratio adaptation with blurred backgrounds, subtitles, text & image watermarks, mosaic masking, multi-segment cuts/concat/split/reverse/side-by-side comparison, photo slideshows, contact sheets, voice mastering, silence detection, and live desktop preview handoff.",
+                        .child(selectable_text(
+                            "settings-mcp-overview-desc",
+                            self.label(
+                                "无需开放终端 Shell 权限，即可让 Claude Desktop、Cursor、Windsurf、Codex、Cherry Studio 等 AI 客户端通过自然语言调用本机媒体引擎：支持智能压缩、横竖屏比例转换与模糊背景、字幕烧录/封装/提取、文字与图片水印、局部打码、多段剪辑/拼接/分段/倒放/分屏对比、多图幻灯片、缩略图拼图、人声优化与静音检测，并可一键推送至桌面窗口实时对比预览。",
+                                "Let Claude Desktop, Cursor, Windsurf, Codex, and Cherry Studio run local media workflows in plain language without shell access: smart compression, aspect-ratio adaptation with blurred backgrounds, subtitles, text & image watermarks, mosaic masking, multi-segment cuts/concat/split/reverse/side-by-side comparison, photo slideshows, contact sheets, voice mastering, silence detection, and live desktop preview handoff.",
+                            ),
                         )),
                 )
                 .child(
@@ -493,7 +506,7 @@ impl SettingsPanel {
         let mcp_bin = mcp_exe.unwrap_or_else(|| {
             desktop.with_file_name(format!("ffcraft-mcp{}", std::env::consts::EXE_SUFFIX))
         });
-        let mcp_bin_str = mcp_bin.display().to_string();
+        let mcp_bin_str = core::display_path(&mcp_bin);
         let mcp_json = serde_json::to_string_pretty(&serde_json::json!({
             "mcpServers": {
                 "ffcraft": {
@@ -503,8 +516,8 @@ impl SettingsPanel {
             }
         }))
         .unwrap_or_default();
-        let claude_code_cmd = format!("claude mcp add ffcraft -- \"{}\"", mcp_bin.display());
-        let codex_cmd = format!("codex mcp add ffcraft -- \"{}\"", mcp_bin.display());
+        let claude_code_cmd = format!("claude mcp add ffcraft -- \"{mcp_bin_str}\"");
+        let codex_cmd = format!("codex mcp add ffcraft -- \"{mcp_bin_str}\"");
 
         // 2. MCP One-Click Integration Card
         let mut mcp_card = div()
@@ -566,9 +579,12 @@ impl SettingsPanel {
                 div()
                     .caption()
                     .text_color(cx.theme().muted_foreground)
-                    .child(self.label(
-                        "未检测到独立的 ffcraft-mcp.exe（FFCraft Pro 商业组件）。安装后放入同目录或 PATH 即可一键接入。",
-                        "Standalone ffcraft-mcp.exe (FFCraft Pro) not found. Place it beside FFCraft.exe or on PATH to enable one-click MCP setup.",
+                    .child(selectable_text(
+                        "settings-mcp-missing-hint",
+                        self.label(
+                            "未检测到独立的 ffcraft-mcp.exe（FFCraft Pro 商业组件）。安装后放入同目录或 PATH 即可一键接入。",
+                            "Standalone ffcraft-mcp.exe (FFCraft Pro) not found. Place it beside FFCraft.exe or on PATH to enable one-click MCP setup.",
+                        ),
                     )),
             );
         } else {
@@ -632,11 +648,11 @@ impl SettingsPanel {
                                                 UiMessage::translated(
                                                     format!(
                                                         "已安全合并写入 Claude Desktop 配置：{}（首次备份保留为 .json.bak）",
-                                                        written.display()
+                                                        core::display_path(&written)
                                                     ),
                                                     format!(
                                                         "Merged into Claude Desktop config: {} (initial backup kept as .json.bak)",
-                                                        written.display()
+                                                        core::display_path(&written)
                                                     ),
                                                 )
                                             }
@@ -675,11 +691,11 @@ impl SettingsPanel {
                                                 UiMessage::translated(
                                                     format!(
                                                         "已安全合并写入 Cursor MCP 配置：{}（首次备份保留为 .json.bak）",
-                                                        written.display()
+                                                        core::display_path(&written)
                                                     ),
                                                     format!(
                                                         "Merged into Cursor MCP config: {} (initial backup kept as .json.bak)",
-                                                        written.display()
+                                                        core::display_path(&written)
                                                     ),
                                                 )
                                             }
@@ -722,11 +738,11 @@ impl SettingsPanel {
                                                 UiMessage::translated(
                                                     format!(
                                                         "已安全合并写入 Windsurf MCP 配置：{}（首次备份保留为 .json.bak）",
-                                                        written.display()
+                                                        core::display_path(&written)
                                                     ),
                                                     format!(
                                                         "Merged into Windsurf MCP config: {} (initial backup kept as .json.bak)",
-                                                        written.display()
+                                                        core::display_path(&written)
                                                     ),
                                                 )
                                             }
@@ -781,9 +797,10 @@ impl SettingsPanel {
                 } else {
                     gpui_kit::black().opacity(0.04)
                 })
+                .font_family(cx.theme().mono_font_family.clone())
                 .caption()
                 .whitespace_normal()
-                .child(mcp_json.clone()),
+                .child(selectable_text("settings-mcp-json-block", mcp_json.clone())),
         );
         panel = panel.child(mcp_card);
 
@@ -811,9 +828,12 @@ impl SettingsPanel {
                     div()
                         .caption()
                         .text_color(cx.theme().muted_foreground)
-                        .child(self.label(
-                            "• 智能转码与体积控制：按目标 MB 压缩发微信、批量扫描文件夹转格式、自动去黑边、GPU 硬件极速导出。\n• 画面与剪辑编排：横屏转 9:16 竖屏加模糊背景、文字/图片水印、局部打码、删减中间片段、拼接/分段/倒放/左右分屏对比。\n• 音频字幕与图文：硬字幕压制、MKV 软字幕封装与提取、播客人声压缩与响度均衡、静音检测跳剪、消除人声留伴奏、照片配乐幻灯片与 3×3 缩略图拼图。",
-                            "• Smart Transcode & Size Budget: Target-MiB compression for chat apps, folder batch scanning, auto black-bar crop, GPU hardware acceleration.\n• Framing & Editing: Landscape-to-9:16 vertical with blurred background, text/image watermarks, localized mosaic/blur, middle-segment cuts, concat/split/reverse/side-by-side comparison.\n• Audio, Subtitles & Stills: Hard/soft subtitles & extraction, podcast compression & loudnorm, silence jump-cut detection, vocal attenuation, photo slideshows, and 3×3 contact sheets.",
+                        .child(selectable_text(
+                            "settings-mcp-workflows-desc",
+                            self.label(
+                                "• 智能转码与体积控制：按目标 MB 压缩发微信、批量扫描文件夹转格式、自动去黑边、GPU 硬件极速导出。\n• 画面与剪辑编排：横屏转 9:16 竖屏加模糊背景、文字/图片水印、局部打码、删减中间片段、拼接/分段/倒放/左右分屏对比。\n• 音频字幕与图文：硬字幕压制、MKV 软字幕封装与提取、播客人声压缩与响度均衡、静音检测跳剪、消除人声留伴奏、照片配乐幻灯片与 3×3 缩略图拼图。",
+                                "• Smart Transcode & Size Budget: Target-MiB compression for chat apps, folder batch scanning, auto black-bar crop, GPU hardware acceleration.\n• Framing & Editing: Landscape-to-9:16 vertical with blurred background, text/image watermarks, localized mosaic/blur, middle-segment cuts, concat/split/reverse/side-by-side comparison.\n• Audio, Subtitles & Stills: Hard/soft subtitles & extraction, podcast compression & loudnorm, silence jump-cut detection, vocal attenuation, photo slideshows, and 3×3 contact sheets.",
+                            ),
                         )),
                 ),
         );
@@ -840,7 +860,10 @@ impl SettingsPanel {
                     .caption()
                     .whitespace_normal()
                     .text_color(cx.theme().muted_foreground)
-                    .child(cli.display().to_string()),
+                    .child(selectable_text(
+                        "settings-cli-exe-path",
+                        core::display_path(&cli),
+                    )),
             );
 
         if cli_exists {
@@ -892,18 +915,19 @@ impl SettingsPanel {
                     ui_button::action("settings-cli-copy", Treatment::Secondary, cx)
                         .label(self.label("复制 CLI 路径", "Copy CLI path"))
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                cli_copy.display().to_string(),
-                            ))
+                            cx.write_to_clipboard(ClipboardItem::new_string(core::display_path(
+                                &cli_copy,
+                            )))
                         }),
                 );
             cli_card = cli_card.child(row).child(
                 div()
                     .caption()
                     .text_color(cx.theme().muted_foreground)
-                    .child(
+                    .child(selectable_text(
+                        "settings-cli-subcmds",
                         "ffc convert · concat · split · cut · reverse · stack · frames · contact-sheet · slideshow · analyze · handoff · mcp",
-                    ),
+                    )),
             );
         }
         panel.child(cli_card)
@@ -961,7 +985,7 @@ impl SettingsPanel {
                                             if let Some(path) = paths.first() {
                                                 this.output[0].update(cx, |input, cx| {
                                                     input.set_value(
-                                                        path.to_string_lossy().into_owned(),
+                                                        core::display_path(path),
                                                         window,
                                                         cx,
                                                     )
@@ -1076,14 +1100,17 @@ impl SettingsPanel {
             div()
                 .caption()
                 .text_color(cx.theme().muted_foreground)
-                .child(format!(
-                "{} {}",
-                retention.description(self.english),
-                self.label(
-                    "详细模式另记录导入属性和每项任务的编码参数。",
-                    "Detailed mode also records media properties and each job’s encoding settings."
-                )
-            )),
+                .child(selectable_text(
+                    "settings-activity-desc",
+                    format!(
+                        "{} {}",
+                        retention.description(self.english),
+                        self.label(
+                            "详细模式另记录导入属性和每项任务的编码参数。",
+                            "Detailed mode also records media properties and each job’s encoding settings."
+                        )
+                    ),
+                )),
         );
 
         // Auto-delete / retention period selector
@@ -1258,7 +1285,11 @@ impl SettingsPanel {
                     ),
             );
         if let Some(error) = error {
-            panel = panel.child(div().text_color(cx.theme().danger).child(error));
+            panel = panel.child(
+                div()
+                    .text_color(cx.theme().danger)
+                    .child(selectable_text("settings-activity-error", error)),
+            );
         }
         for (i, path) in self.logs.iter().enumerate() {
             let view = path.clone();
@@ -1269,12 +1300,13 @@ impl SettingsPanel {
                     .items_center()
                     .gap(Space::TIGHT)
                     .child(
-                        div().min_w_0().flex_1().text_ellipsis().child(
+                        div().min_w_0().flex_1().child(selectable_text(
+                            ("settings-log-file", i),
                             path.file_name()
                                 .unwrap_or_default()
                                 .to_string_lossy()
                                 .into_owned(),
-                        ),
+                        )),
                     )
                     .child(
                         ui_button::compact_action(("log-view", i), Treatment::Secondary, cx)
@@ -1371,13 +1403,18 @@ impl SettingsPanel {
                                 .track_scroll(&preview_scroll)
                                 .min_w_0()
                                 .whitespace_normal()
+                                .font_family(cx.theme().mono_font_family.clone())
                                 .caption()
-                                .child(text.clone()),
+                                .child(selectable_text("settings-log-preview-text", text.clone())),
                         )
                         .vertical_scrollbar(&preview_scroll),
                 );
         } else {
-            panel = panel.children(recent.into_iter().map(|entry| div().caption().child(entry)));
+            panel = panel.children(recent.into_iter().enumerate().map(|(idx, entry)| {
+                div()
+                    .caption()
+                    .child(selectable_text(("settings-activity-recent", idx), entry))
+            }));
         }
         panel
     }
@@ -1422,7 +1459,7 @@ fn install_mcp_client_config(
     servers.insert(
         "ffcraft".to_owned(),
         serde_json::json!({
-            "command": fft_path.display().to_string(),
+            "command": core::display_path(fft_path),
             "args": []
         }),
     );

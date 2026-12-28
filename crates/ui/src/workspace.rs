@@ -209,10 +209,12 @@ fn create_pdf_thumbnail(
 }
 
 fn create_image_thumbnail(
+    engine: &core::libff::Engine,
     input: &std::path::Path,
     cancel: &Cancellation,
 ) -> Option<tempfile::TempPath> {
     cancel.check().ok()?;
+    core::ensure_platform_image_decoders();
     let tmp = tempfile::Builder::new()
         .prefix("ffcraft-img-thumb-")
         .suffix(".png")
@@ -227,8 +229,23 @@ fn create_image_thumbnail(
         overwrite: true,
         ..Default::default()
     };
-    core::libff::convert_raster_image(input, &tmp, &opts, &cancel.libff_token(), &|_| {}).ok()?;
-    Some(tmp)
+    if core::libff::convert_raster_image(input, &tmp, &opts, &cancel.libff_token(), &|_| {}).is_ok()
+    {
+        return Some(tmp);
+    }
+    // Fallback to FFmpeg preview decoder for formats decoded by libavcodec (HEIC, JXL, JP2, EXR, HDR, PSD, APNG).
+    let mut pass = Settings::new(Mode::Media);
+    pass.format = Format::Mp4;
+    let pair =
+        core::render_preview_pair(engine, input, 0.0, &pass, 256, &cancel.libff_token()).ok()?;
+    let bmp = preview::bmp_bytes_from_bgra(pair.raw.width, pair.raw.height, &pair.raw.bgra)?;
+    let mut bmp_tmp = tempfile::Builder::new()
+        .prefix("ffcraft-img-thumb-")
+        .suffix(".bmp")
+        .tempfile_in(std::env::temp_dir())
+        .ok()?;
+    std::io::Write::write_all(&mut bmp_tmp, &bmp).ok()?;
+    Some(bmp_tmp.into_temp_path())
 }
 
 fn cleanup_thumbnail(row: &Row) {
@@ -478,6 +495,41 @@ pub(super) struct AiAssistantState {
     pub(super) probe_task: Option<Task<()>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ImageSizeUnit {
+    #[default]
+    Kb,
+    Mb,
+}
+
+impl ImageSizeUnit {
+    pub(super) fn to_kib(self, value: f64) -> f64 {
+        match self {
+            Self::Kb => value,
+            Self::Mb => value * 1024.0,
+        }
+    }
+
+    pub(super) fn format_from_kib(self, kib: f64) -> String {
+        if !kib.is_finite() || kib <= 0.0 {
+            return "0".to_owned();
+        }
+        let val = match self {
+            Self::Kb => kib,
+            Self::Mb => kib / 1024.0,
+        };
+        let s = format!("{val:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Kb => "KB",
+            Self::Mb => "MB",
+        }
+    }
+}
+
 pub struct TrialWorkspace {
     focus: FocusHandle,
     theme_override: Option<ThemeMode>,
@@ -488,6 +540,7 @@ pub struct TrialWorkspace {
     mode_started: std::time::Instant,
     mode_direction: i8,
     param_tab: ParamTab,
+    image_target_unit: ImageSizeUnit,
     custom_presets: Vec<core::Preset>,
     hardware_summary: String,
     has_hardware_encoder: bool,
@@ -506,6 +559,10 @@ pub struct TrialWorkspace {
     terminal_history: Vec<String>,
     terminal_running: bool,
     terminal_cancel: Option<Cancellation>,
+    #[cfg(windows)]
+    system_tray: Option<ffcraft_windows_process::SystemTray>,
+    #[cfg(windows)]
+    tray_poll_task: Option<Task<()>>,
     expanded_sections: HashSet<&'static str>,
     settings_spin: u32,
     console_open: bool,
@@ -815,6 +872,11 @@ impl TrialWorkspace {
                     cx.notify();
                     false
                 } else {
+                    #[cfg(windows)]
+                    {
+                        this.tray_poll_task = None;
+                        this.system_tray = None;
+                    }
                     true
                 }
             })
@@ -861,10 +923,13 @@ impl TrialWorkspace {
             edition,
             ..core::libff::EngineConfig::default()
         };
+        core::ensure_platform_image_decoders();
         let activity = crate::activity::ActivityLog::new();
         let ai_chat_retention = crate::ai_history::load_retention();
         let persisted_ai_store = crate::ai_history::load_and_prune(ai_chat_retention);
-        let cached_desktop_exe = std::env::current_exe().ok();
+        let cached_desktop_exe = std::env::current_exe()
+            .ok()
+            .map(|p| core::strip_windows_verbatim(&p));
         let cached_cli_path = Self::cli_executable_path();
         let past_instant = cx.background_executor().now() - Duration::from_secs(10);
         let mut this = Self {
@@ -877,6 +942,7 @@ impl TrialWorkspace {
             mode_started: cx.background_executor().now() - Duration::from_secs(1),
             mode_direction: 1,
             param_tab: ParamTab::General,
+            image_target_unit: ImageSizeUnit::Kb,
             custom_presets: crate::activity::data_dir()
                 .ok()
                 .and_then(|dir| fs::read(dir.join("presets.json")).ok())
@@ -955,6 +1021,10 @@ impl TrialWorkspace {
             terminal_history: Vec::new(),
             terminal_running: false,
             terminal_cancel: None,
+            #[cfg(windows)]
+            system_tray: None,
+            #[cfg(windows)]
+            tray_poll_task: None,
             expanded_sections: HashSet::new(),
             settings_spin: 0,
             console_open: false,
@@ -1231,7 +1301,7 @@ impl TrialWorkspace {
     }
 
     pub(in crate::workspace) fn cli_executable_path() -> Option<PathBuf> {
-        let desktop = std::env::current_exe().ok()?;
+        let desktop = core::strip_windows_verbatim(&std::env::current_exe().ok()?);
         for name in ["ffc", "ffcraft-cli", "fft"] {
             let cli = desktop.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             if cli.is_file() {
@@ -1459,7 +1529,10 @@ impl TrialWorkspace {
             (FPS, s.fps.to_string()),
             (AUDIO, s.audio_kbps.to_string()),
             (PNG, s.png_level.to_string()),
-            (IMAGE_TARGET, s.image_target_kib.to_string()),
+            (
+                IMAGE_TARGET,
+                self.image_target_unit.format_from_kib(s.image_target_kib),
+            ),
             (TRIM_START, s.trim_start.to_string()),
             (
                 TRIM_END,
@@ -2691,14 +2764,40 @@ impl TrialWorkspace {
                 }
             }
             if s.format.mode() == Mode::Image {
-                match self.value(IMAGE_TARGET, cx).trim().parse::<f64>() {
-                    Ok(v) if v.is_finite() && v >= 0. => s.image_target_kib = v,
+                let raw_target = self.value(IMAGE_TARGET, cx);
+                let trimmed = raw_target.trim();
+                let parsed_target = if trimmed.is_empty() {
+                    Ok(0.0)
+                } else {
+                    trimmed.parse::<f64>()
+                };
+                match parsed_target {
+                    Ok(v) if v.is_finite() && v >= 0. => {
+                        let prev = s.image_target_kib;
+                        let kib = self.image_target_unit.to_kib(v);
+                        s.image_target_kib = kib;
+                        // On lossless formats, auto-enable resize when user first sets a size
+                        // target so auto-compression can reliably hit the requested size.
+                        let is_lossless = matches!(
+                            s.format,
+                            Format::Png | Format::Bmp | Format::Tiff | Format::Tga | Format::Qoi
+                        ) || (s.format == Format::Webp && s.webp_lossless);
+                        if prev <= 0.0 && kib > 0.0 && is_lossless {
+                            s.allow_image_resize = true;
+                        }
+                    }
                     _ => record_err(
                         Some(IMAGE_TARGET),
-                        tr(
-                            "图片体积上限需 >= 0 KiB",
-                            "Image size limit must be >= 0 KiB",
-                        ),
+                        match self.image_target_unit {
+                            ImageSizeUnit::Kb => tr(
+                                "图片目标体积需 >= 0 KB",
+                                "Image target size must be >= 0 KB",
+                            ),
+                            ImageSizeUnit::Mb => tr(
+                                "图片目标体积需 >= 0 MB",
+                                "Image target size must be >= 0 MB",
+                            ),
+                        },
                     ),
                 }
                 match parse_u32(ALPHA_DILATE, "Alpha 扩色", "Alpha dilation") {
@@ -2823,12 +2922,152 @@ impl TrialWorkspace {
         self.load_editor(window, cx);
         cx.notify();
     }
+    pub fn is_english(&self) -> bool {
+        self.english
+    }
+
+    #[cfg(windows)]
+    pub fn attach_system_tray(
+        &mut self,
+        tray: ffcraft_windows_process::SystemTray,
+        rx: mpsc::Receiver<ffcraft_windows_process::TrayAction>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.system_tray = Some(tray);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let mut actions = Vec::new();
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(act) => actions.push(act),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                let updated = this.update_in(cx, |this, window, cx| {
+                    if let Some(tray) = &this.system_tray {
+                        tray.set_english(this.english);
+                        let tip = if this.work_in_flight() {
+                            let active = this
+                                .rows
+                                .iter()
+                                .filter(|r| matches!(r.state, RowState::Running))
+                                .count();
+                            let pct = this
+                                .rows
+                                .iter()
+                                .find(|r| matches!(r.state, RowState::Running))
+                                .map(|r| (r.progress * 100.0).round() as u32)
+                                .unwrap_or(0);
+                            if this.english {
+                                format!("FFCraft — Processing ({active} active, {pct}%)")
+                            } else {
+                                format!("FFCraft — 处理中（{active} 项，{pct}%）")
+                            }
+                        } else {
+                            "FFCraft".to_owned()
+                        };
+                        tray.set_tooltip(&tip);
+                    }
+                    for action in actions {
+                        use ffcraft_windows_process::TrayAction;
+                        match action {
+                            TrayAction::ShowWindow => {
+                                cx.activate(true);
+                                window.activate_window();
+                            }
+                            TrayAction::SwitchModeMedia => {
+                                this.dismiss_sheet(cx);
+                                this.change_mode(Mode::Media, window, cx);
+                                cx.activate(true);
+                                window.activate_window();
+                            }
+                            TrayAction::SwitchModeAudio => {
+                                this.dismiss_sheet(cx);
+                                this.change_mode(Mode::Audio, window, cx);
+                                cx.activate(true);
+                                window.activate_window();
+                            }
+                            TrayAction::SwitchModeImage => {
+                                this.dismiss_sheet(cx);
+                                this.change_mode(Mode::Image, window, cx);
+                                cx.activate(true);
+                                window.activate_window();
+                            }
+                            TrayAction::SwitchModePdf => {
+                                this.dismiss_sheet(cx);
+                                this.change_mode(Mode::Pdf, window, cx);
+                                cx.activate(true);
+                                window.activate_window();
+                            }
+                            TrayAction::AddFiles => {
+                                cx.activate(true);
+                                window.activate_window();
+                                this.import_files(&ImportFiles, window, cx);
+                            }
+                            TrayAction::OpenAiStudio => {
+                                cx.activate(true);
+                                window.activate_window();
+                                this.open_ai_assistant(window, cx);
+                            }
+                            TrayAction::OpenSettings => {
+                                cx.activate(true);
+                                window.activate_window();
+                                this.open_settings(window, cx);
+                            }
+                            TrayAction::Quit => {
+                                this.stop_preview_workers(Some(window));
+                                if let Some(cancel) = this.terminal_cancel.take() {
+                                    cancel.cancel();
+                                }
+                                if let Some(cancel) = this.ai_assistant.cancel.take() {
+                                    cancel.cancel();
+                                }
+                                if this.work_in_flight() || this.prompt_task.is_some() {
+                                    if let Some(tray) = &this.system_tray {
+                                        tray.show_main_window();
+                                    }
+                                    cx.activate(true);
+                                    window.activate_window();
+                                    this.closing = true;
+                                    this.cancel_workers();
+                                    cx.notify();
+                                } else {
+                                    this.tray_poll_task = None;
+                                    this.system_tray = None;
+                                    window.remove_window();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+                if updated.is_err() || disconnected {
+                    break;
+                }
+            }
+        });
+        self.tray_poll_task = Some(task);
+    }
+
     pub fn apply_handoff_path(
         &mut self,
         path: &std::path::Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(windows)]
+        if let Some(tray) = &self.system_tray {
+            tray.show_main_window();
+        }
         if core::WorkspaceHandoff::is_managed_inbox_file(path) {
             if let Some(claimed) = core::WorkspaceHandoff::claim_inbox_file(path) {
                 let loaded = core::WorkspaceHandoff::load(&claimed);
@@ -2874,7 +3113,7 @@ impl TrialWorkspace {
         }
         self.defaults.insert(handoff.mode, handoff.settings.clone());
         if let Some(dir) = handoff.output_directory {
-            self.set_field(OUTPUT, dir.to_string_lossy().into_owned(), window, cx);
+            self.set_field(OUTPUT, core::display_path(&dir), window, cx);
         }
         if let Some(pattern) = handoff.output_pattern {
             self.set_field(PATTERN, pattern, window, cx);
@@ -2888,11 +3127,13 @@ impl TrialWorkspace {
         let mut to_import = Vec::new();
         let mut matched_row_id = None;
         for path in handoff.files {
-            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let path = core::strip_windows_verbatim(&path);
+            let canonical = core::canonicalize_clean(&path).unwrap_or_else(|_| path.clone());
             if let Some(row) = self.rows.iter().find(|r| {
                 r.mode == handoff.mode
                     && (r.input == path
-                        || r.input.canonicalize().unwrap_or_else(|_| r.input.clone()) == canonical)
+                        || core::canonicalize_clean(&r.input).unwrap_or_else(|_| r.input.clone())
+                            == canonical)
             }) {
                 self.settings.insert(row.scope, handoff.settings.clone());
                 if matched_row_id.is_none() {
@@ -3607,7 +3848,7 @@ impl TrialWorkspace {
                 match result {
                     Ok(Ok(Some(paths))) if output => {
                         if let Some(path) = paths.first() {
-                            this.set_field(OUTPUT, path.to_string_lossy().into_owned(), window, cx);
+                            this.set_field(OUTPUT, core::display_path(path), window, cx);
                             this.apply_editor(cx);
                         }
                     }
@@ -3661,14 +3902,119 @@ impl TrialWorkspace {
             }
         }
     }
+    fn mode_display_name(mode: Mode) -> (&'static str, &'static str) {
+        match mode {
+            Mode::Media => ("影音处理", "Media"),
+            Mode::Audio => ("音频处理", "Audio"),
+            Mode::Image => ("图片处理", "Image"),
+            Mode::Pdf => ("PDF 处理", "PDF"),
+        }
+    }
+
     fn begin_import(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         if self.operation.is_some() {
             return;
         }
+        // Smart mode detection for dropped / picked files:
+        // If none of the provided files match the current mode, automatically switch to the
+        // matching processing mode (e.g. dropping `.png`/`.jxr` in Media mode -> Image mode,
+        // dropping `.pdf` -> PDF mode, dropping `.mp4` in Image mode -> Media mode) so dragging
+        // valid media files never feels unresponsive.
+        let mut any_matches_current = false;
+        let mut inferred_counts = [0usize; 4]; // [Media, Audio, Image, Pdf]
+        let mut first_inferred: Option<Mode> = None;
+        let mut other_mode_files = 0usize;
+        for p in &paths {
+            let matches_here = if p.is_dir() {
+                core::infer_mode_for_path(p).is_some_and(|m| {
+                    m == self.mode
+                        || (self.mode == Mode::Pdf && m == Mode::Image)
+                        || (self.mode == Mode::Audio && m == Mode::Media)
+                        || (self.mode == Mode::Media && m == Mode::Audio)
+                })
+            } else {
+                core::is_supported_in_mode(p, self.mode)
+            };
+            if matches_here {
+                any_matches_current = true;
+            } else if let Some(m) = core::infer_mode_for_path(p) {
+                other_mode_files += 1;
+                first_inferred.get_or_insert(m);
+                let idx = match m {
+                    Mode::Media => 0,
+                    Mode::Audio => 1,
+                    Mode::Image => 2,
+                    Mode::Pdf => 3,
+                };
+                inferred_counts[idx] += 1;
+            }
+        }
+
+        let mut switch_notice: Option<UiMessage> = None;
+        if !any_matches_current {
+            let max_count = inferred_counts.iter().copied().max().unwrap_or(0);
+            if max_count == 0 {
+                self.notice = UiMessage::translated(
+                    "不支持的文件格式（支持视频、音频、图片及 PDF）",
+                    "Unsupported file type (supports video, audio, image, and PDF)",
+                );
+                cx.notify();
+                return;
+            }
+            let modes = [Mode::Media, Mode::Audio, Mode::Image, Mode::Pdf];
+            let target_mode = first_inferred
+                .filter(|&m| {
+                    let idx = match m {
+                        Mode::Media => 0,
+                        Mode::Audio => 1,
+                        Mode::Image => 2,
+                        Mode::Pdf => 3,
+                    };
+                    inferred_counts[idx] == max_count
+                })
+                .unwrap_or_else(|| {
+                    inferred_counts
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|&(_, c)| *c)
+                        .map(|(i, _)| modes[i])
+                        .unwrap_or(self.mode)
+                });
+            if target_mode != self.mode {
+                self.change_mode(target_mode, window, cx);
+                let (zh, en) = Self::mode_display_name(target_mode);
+                let extra = other_mode_files.saturating_sub(max_count);
+                switch_notice = Some(if extra > 0 {
+                    UiMessage::translated(
+                        format!(
+                            "已自动切换至「{zh}」模式并导入（另有 {extra} 个其他类型文件需在对应模式处理）"
+                        ),
+                        format!(
+                            "Auto-switched to {en} mode ({extra} file(s) of another type skipped)"
+                        ),
+                    )
+                } else {
+                    UiMessage::translated(
+                        format!("已根据拖入文件自动切换至「{zh}」模式"),
+                        format!("Auto-switched to {en} mode for dropped files"),
+                    )
+                });
+            }
+        } else if other_mode_files > 0 {
+            let other_mode = first_inferred.unwrap_or(Mode::Media);
+            let (zh, en) = Self::mode_display_name(other_mode);
+            switch_notice = Some(UiMessage::translated(
+                format!("已导入当前模式文件；另有 {other_mode_files} 个文件属于「{zh}」模式"),
+                format!(
+                    "Imported matching files; {other_mode_files} other file(s) belong to {en} mode"
+                ),
+            ));
+        }
+
         self.import_seed = self.current().clone();
         self.imported = 0;
         self.skipped = 0;
-        self.notice = UiMessage::default();
+        self.notice = switch_notice.unwrap_or_default();
         let mode = self.mode;
         let cache = self.media_cache.clone();
         let Some(engine) = self.libff_engine.clone() else {
@@ -3710,7 +4056,7 @@ impl TrialWorkspace {
                     let thumb = match kind {
                         ThumbKind::Pdf => create_pdf_thumbnail(&engine, &input, &cancel),
                         ThumbKind::Video => create_video_thumbnail(&engine, &input, &cancel),
-                        ThumbKind::Image => create_image_thumbnail(&input, &cancel),
+                        ThumbKind::Image => create_image_thumbnail(&engine, &input, &cancel),
                     };
                     if let Some(thumbnail) = thumb {
                         let _ = sender.send(Message::Thumbnail(input, thumbnail));
@@ -4222,11 +4568,11 @@ impl TrialWorkspace {
                     s.pdf.action.as_str().to_owned(),
                 ];
                 for row in &checked {
-                    parts.push(quote_arg(&row.input.display().to_string()));
+                    parts.push(quote_arg(&core::display_path(&row.input)));
                 }
                 if let Some(dir) = &out_dir {
                     parts.push("--out-dir".into());
-                    parts.push(quote_arg(&dir.display().to_string()));
+                    parts.push(quote_arg(&core::display_path(dir)));
                 }
                 if s.pdf.action == core::PdfAction::FromImages {
                     let sz = match s.pdf.page_size {
@@ -6822,7 +7168,7 @@ impl TrialWorkspace {
         let info = &row.info;
         let mut out = String::new();
         out.push_str("=== FFCraft MediaInfo & Metadata Report ===\n");
-        out.push_str(&format!("File: {}\n", row.input.display()));
+        out.push_str(&format!("File: {}\n", core::display_path(&row.input)));
         out.push_str(&format!("Size: {} bytes\n", info.bytes));
         if !info.format_name.is_empty() {
             out.push_str(&format!(

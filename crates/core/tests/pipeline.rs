@@ -219,7 +219,10 @@ fn real_media_formats_import_conflicts_and_failure_continuation() {
         },
     )
     .unwrap();
-    assert_eq!(imported, vec![image.canonicalize().unwrap()]);
+    assert_eq!(
+        imported,
+        vec![ffcraft_core::canonicalize_clean(&image).unwrap()]
+    );
     let mut requests = Vec::new();
     for (id, format) in [
         Format::Mp4,
@@ -868,7 +871,9 @@ fn all_inputs_aliases_collisions_and_naming_stay_protected() {
                 .output
                 .parent()
                 .unwrap(),
-            root.canonicalize().unwrap().join("outputs")
+            ffcraft_core::canonicalize_clean(root)
+                .unwrap()
+                .join("outputs")
         );
     }
     assert!(
@@ -1156,7 +1161,10 @@ fn real_silent_video_audio_removal_jpeg_and_broken_middle_task() {
         }
     })
     .unwrap();
-    assert_eq!(imported, vec![jpeg.canonicalize().unwrap()]);
+    assert_eq!(
+        imported,
+        vec![ffcraft_core::canonicalize_clean(&jpeg).unwrap()]
+    );
     let requests = inputs
         .iter()
         .enumerate()
@@ -1382,7 +1390,10 @@ fn missing_queue_positions_and_recursive_managed_outputs_are_protected() {
         },
     )
     .unwrap();
-    assert_eq!(found, vec![video.canonicalize().unwrap()]);
+    assert_eq!(
+        found,
+        vec![ffcraft_core::canonicalize_clean(&video).unwrap()]
+    );
     let mut explicit = Vec::new();
     discover(vec![output.clone()], Mode::Media, &tools, &token, |e| {
         if let ImportEvent::File { path, root, .. } = e {
@@ -1391,7 +1402,10 @@ fn missing_queue_positions_and_recursive_managed_outputs_are_protected() {
         }
     })
     .unwrap();
-    assert_eq!(explicit, vec![output.canonicalize().unwrap()]);
+    assert_eq!(
+        explicit,
+        vec![ffcraft_core::canonicalize_clean(&output).unwrap()]
+    );
 }
 
 #[test]

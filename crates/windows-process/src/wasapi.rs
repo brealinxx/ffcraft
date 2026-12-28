@@ -12,10 +12,10 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use windows_sys::Win32::{
@@ -211,6 +211,49 @@ struct SharedAudio {
     space_cv: Condvar,
     muted: AtomicBool,
     frames_written: AtomicU64,
+    frames_pushed: AtomicU64,
+    frames_popped: AtomicU64,
+    hw_padding_frames: AtomicU32,
+    hw_padding_us: AtomicU64,
+    stream_latency_frames: AtomicU32,
+    origin_instant: Instant,
+}
+
+/// Lock-free, thread-safe reader for live audible WASAPI playback timing.
+#[derive(Clone)]
+pub struct WasapiClock {
+    sample_rate: u32,
+    shared: Arc<SharedAudio>,
+}
+
+impl WasapiClock {
+    /// Total PCM frames pushed into the player since open.
+    pub fn pushed_frames(&self) -> u64 {
+        self.shared.frames_pushed.load(Ordering::Acquire)
+    }
+
+    /// Estimated PCM frames that have actually exited the Windows audio endpoint
+    /// (accounting for ring buffer, WASAPI hardware padding, sub-tick interpolation,
+    /// and downstream mixer/driver stream latency).
+    pub fn played_frames(&self) -> f64 {
+        let popped = self.shared.frames_popped.load(Ordering::Acquire);
+        let padding = self.shared.hw_padding_frames.load(Ordering::Acquire) as u64;
+        let sampled_us = self.shared.hw_padding_us.load(Ordering::Acquire);
+        let now_us = self.shared.origin_instant.elapsed().as_micros() as u64;
+        let dt_secs = (now_us.saturating_sub(sampled_us) as f64 / 1_000_000.0).min(0.015);
+        let interp_frames = dt_secs * self.sample_rate as f64;
+        let latency = self.shared.stream_latency_frames.load(Ordering::Relaxed) as f64;
+        let base_played = popped.saturating_sub(padding) as f64;
+        let est_played = (base_played + interp_frames).min(popped as f64);
+        (est_played - latency).max(0.0)
+    }
+
+    /// Remaining audio seconds queued in ring buffer + WASAPI endpoint + mixer latency.
+    pub fn buffered_seconds(&self) -> f64 {
+        let pushed = self.pushed_frames() as f64;
+        let played = self.played_frames();
+        (pushed - played).max(0.0) / self.sample_rate as f64
+    }
 }
 
 /// Safe handle to a live native Windows WASAPI shared-mode stereo Float32 audio stream.
@@ -223,8 +266,9 @@ pub struct WasapiPlayer {
 
 fn aligned_ring_capacity(sample_rate: u32, channels: u16) -> usize {
     let ch = (channels.clamp(1, 2)) as usize;
-    // Hold up to ~350ms of whole multi-channel frames so interleaved L/R samples never split.
-    let max_frames = ((sample_rate.max(8_000) as usize) * 35 / 100).max(1);
+    // Hold up to ~150ms of whole multi-channel frames so interleaved L/R samples never split
+    // while keeping seek, mute, A/B switching, and A/V sync tight.
+    let max_frames = ((sample_rate.max(8_000) as usize) * 15 / 100).max(1);
     max_frames * ch
 }
 
@@ -243,6 +287,12 @@ impl WasapiPlayer {
             space_cv: Condvar::new(),
             muted: AtomicBool::new(false),
             frames_written: AtomicU64::new(0),
+            frames_pushed: AtomicU64::new(0),
+            frames_popped: AtomicU64::new(0),
+            hw_padding_frames: AtomicU32::new(0),
+            hw_padding_us: AtomicU64::new(0),
+            stream_latency_frames: AtomicU32::new(0),
+            origin_instant: Instant::now(),
         });
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<io::Result<()>>();
@@ -279,6 +329,24 @@ impl WasapiPlayer {
         self.channels
     }
 
+    /// Return a lightweight lock-free clock handle for cross-thread A/V synchronization.
+    pub fn clock(&self) -> WasapiClock {
+        WasapiClock {
+            sample_rate: self.sample_rate,
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// Total PCM frames pushed into the player since open.
+    pub fn pushed_frames(&self) -> u64 {
+        self.shared.frames_pushed.load(Ordering::Acquire)
+    }
+
+    /// Remaining seconds of queued audio not yet emitted by the output endpoint.
+    pub fn buffered_seconds(&self) -> f64 {
+        self.clock().buffered_seconds()
+    }
+
     /// Push interleaved `f32` PCM samples. Blocks briefly if the ring buffer is full,
     /// returning `false` if cancelled or stopped.
     pub fn push_interleaved_f32(&self, samples: &[f32], cancel: &AtomicBool) -> bool {
@@ -303,6 +371,9 @@ impl WasapiPlayer {
                 guard
                     .samples
                     .extend(samples[offset..offset + take].iter().copied());
+                self.shared
+                    .frames_pushed
+                    .fetch_add((take / ch) as u64, Ordering::Release);
                 offset += take;
             } else {
                 let wait = self
@@ -326,7 +397,13 @@ impl WasapiPlayer {
     /// Drop queued samples immediately (used on scrub or A/B audio toggle).
     pub fn flush(&self) {
         if let Ok(mut guard) = self.shared.ring.lock() {
+            let dropped_frames = (guard.samples.len() / (self.channels as usize).max(1)) as u64;
             guard.samples.clear();
+            if dropped_frames > 0 {
+                self.shared
+                    .frames_popped
+                    .fetch_add(dropped_frames, Ordering::Release);
+            }
             self.shared.space_cv.notify_all();
         }
     }
@@ -526,6 +603,20 @@ fn run_wasapi_pump(
         return;
     }
 
+    let mut latency_hns: i64 = 0;
+    // SAFETY: client is initialized; GetStreamLatency returns downstream audio engine latency in 100ns units.
+    let lat_hr = unsafe {
+        ((*(*client.as_ptr()).vtbl).get_stream_latency)(client.as_ptr().cast(), &mut latency_hns)
+    };
+    if lat_hr >= 0 && latency_hns > 0 {
+        // Cap at 100ms to guard against anomalous virtual audio drivers.
+        let latency_secs = (latency_hns as f64 / 10_000_000.0).min(0.10);
+        let latency_frames = (latency_secs * sample_rate as f64).round() as u32;
+        shared
+            .stream_latency_frames
+            .store(latency_frames, Ordering::Relaxed);
+    }
+
     let mut render_raw: *mut c_void = null_mut();
     // SAFETY: client is initialized; requesting standard IAudioRenderClient service.
     let hr = unsafe {
@@ -565,6 +656,10 @@ fn run_wasapi_pump(
         if hr < 0 {
             break;
         }
+        let now_us = shared.origin_instant.elapsed().as_micros() as u64;
+        shared.hw_padding_frames.store(padding, Ordering::Release);
+        shared.hw_padding_us.store(now_us, Ordering::Release);
+
         let avail_frames = buffer_frames.saturating_sub(padding);
         if avail_frames == 0 {
             if let Ok(guard) = shared.ring.lock()
@@ -572,7 +667,7 @@ fn run_wasapi_pump(
             {
                 break;
             }
-            thread::sleep(Duration::from_millis(4));
+            thread::sleep(Duration::from_millis(3));
             continue;
         }
 
@@ -594,6 +689,9 @@ fn run_wasapi_pump(
                     }
                 }
                 if take > 0 {
+                    shared
+                        .frames_popped
+                        .fetch_add((take / ch) as u64, Ordering::Release);
                     shared.space_cv.notify_all();
                 }
                 false
@@ -603,13 +701,20 @@ fn run_wasapi_pump(
             break;
         }
 
+        let take_frames = (scratch.len() / ch) as u32;
+        if take_frames == 0 {
+            // Let existing hardware-buffered frames drain naturally without padding untracked silence.
+            thread::sleep(Duration::from_millis(3));
+            continue;
+        }
+
         let muted = shared.muted.load(Ordering::Relaxed);
         let mut data_ptr: *mut u8 = null_mut();
-        // SAFETY: avail_frames <= buffer_frames - padding; GetBuffer returns valid memory for avail_frames * ch f32s.
+        // SAFETY: take_frames <= avail_frames <= buffer_frames - padding; GetBuffer returns valid memory for take_frames * ch f32s.
         let hr = unsafe {
             ((*(*render.as_ptr()).vtbl).get_buffer)(
                 render.as_ptr().cast(),
-                avail_frames,
+                take_frames,
                 &mut data_ptr,
             )
         };
@@ -617,38 +722,37 @@ fn run_wasapi_pump(
             break;
         }
 
-        let flags = if muted || scratch.is_empty() || data_ptr.is_null() {
+        let take_samples = take_frames as usize * ch;
+        let flags = if muted || data_ptr.is_null() {
             AUDCLNT_BUFFERFLAGS_SILENT
         } else {
-            // SAFETY: GetBuffer succeeded for avail_frames > 0 and data_ptr is non-null, pointing to
-            // avail_frames * ch writable f32 samples (4-byte aligned by WASAPI).
+            // SAFETY: GetBuffer succeeded for take_frames > 0 and data_ptr is non-null, pointing to
+            // take_frames * ch writable f32 samples (4-byte aligned by WASAPI).
             unsafe {
-                let out = std::slice::from_raw_parts_mut(data_ptr.cast::<f32>(), needed_samples);
-                let n = scratch.len().min(needed_samples);
-                for i in 0..n {
+                let out = std::slice::from_raw_parts_mut(data_ptr.cast::<f32>(), take_samples);
+                for i in 0..take_samples {
                     out[i] = scratch[i].clamp(-1.0, 1.0);
-                }
-                if n < needed_samples {
-                    out[n..].fill(0.0);
                 }
             }
             0
         };
 
-        // SAFETY: paired with GetBuffer(avail_frames).
+        // SAFETY: paired with GetBuffer(take_frames).
         let hr = unsafe {
-            ((*(*render.as_ptr()).vtbl).release_buffer)(render.as_ptr().cast(), avail_frames, flags)
+            ((*(*render.as_ptr()).vtbl).release_buffer)(render.as_ptr().cast(), take_frames, flags)
         };
         if hr < 0 {
             break;
         }
-        let actual_frames = (scratch.len().min(needed_samples) / ch) as u64;
-        if actual_frames > 0 {
-            shared
-                .frames_written
-                .fetch_add(actual_frames, Ordering::Relaxed);
-        }
-        thread::sleep(Duration::from_millis(4));
+        shared
+            .frames_written
+            .fetch_add(take_frames as u64, Ordering::Relaxed);
+        let post_us = shared.origin_instant.elapsed().as_micros() as u64;
+        shared
+            .hw_padding_frames
+            .store(padding.saturating_add(take_frames), Ordering::Release);
+        shared.hw_padding_us.store(post_us, Ordering::Release);
+        thread::sleep(Duration::from_millis(3));
     }
 
     // SAFETY: stop the live audio client cleanly before releasing COM interfaces.

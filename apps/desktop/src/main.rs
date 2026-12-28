@@ -57,6 +57,23 @@ fn main() {
                 configure_window(window, "FFCraft");
                 cx.new(|cx| {
                     let mut workspace = TrialWorkspace::new(window, cx);
+                    #[cfg(windows)]
+                    if std::env::var_os("FFCRAFT_DISABLE_TRAY").is_none() {
+                        use raw_window_handle::HasWindowHandle;
+                        if let Ok(wh) = HasWindowHandle::window_handle(window) {
+                            match ffcraft_windows_process::SystemTray::start_for_window(
+                                wh,
+                                workspace.is_english(),
+                            ) {
+                                Ok((tray, rx)) => {
+                                    workspace.attach_system_tray(tray, rx, window, cx);
+                                }
+                                Err(error) => {
+                                    eprintln!("FFCraft system tray: {error}");
+                                }
+                            }
+                        }
+                    }
                     if let Some(path) = handoff_path.as_deref() {
                         workspace.apply_handoff_path(path, window, cx);
                     }

@@ -450,21 +450,53 @@ fn op_media_probe(
     engine: &libff::Engine,
     cancel: &Cancellation,
 ) -> Result<Value, String> {
+    core::ensure_platform_image_decoders();
     let paths = extract_paths(&args)?;
     let mut results = Vec::with_capacity(paths.len());
     for path in paths {
         let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if path
+        let ext = path
             .extension()
             .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-        {
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "pdf" {
             match engine.probe_pdf(&path) {
                 Ok(pdf) => results.push(json!({
                     "ok": true,
                     "path": path,
                     "bytes": bytes,
                     "pdf": pdf
+                })),
+                Err(err) => results.push(json!({
+                    "ok": false,
+                    "path": path,
+                    "error": err.to_string()
+                })),
+            }
+            continue;
+        }
+        if matches!(
+            ext.as_str(),
+            "svg"
+                | "icns"
+                | "ico"
+                | "cur"
+                | "qoi"
+                | "tga"
+                | "dds"
+                | "ktx2"
+                | "dxt5lz4"
+                | "jxr"
+                | "wdp"
+                | "hdp"
+        ) {
+            match libff::probe_raster_image(&path) {
+                Ok(img) => results.push(json!({
+                    "ok": true,
+                    "path": path,
+                    "bytes": bytes,
+                    "image": img
                 })),
                 Err(err) => results.push(json!({
                     "ok": false,
@@ -484,11 +516,22 @@ fn op_media_probe(
                 "bytes": bytes,
                 "media": report
             })),
-            Err(err) => results.push(json!({
-                "ok": false,
-                "path": path,
-                "error": err.to_string()
-            })),
+            Err(err) => {
+                if let Ok(img) = libff::probe_raster_image(&path) {
+                    results.push(json!({
+                        "ok": true,
+                        "path": path,
+                        "bytes": bytes,
+                        "image": img
+                    }));
+                } else {
+                    results.push(json!({
+                        "ok": false,
+                        "path": path,
+                        "error": err.to_string()
+                    }));
+                }
+            }
         }
     }
     Ok(json!({
@@ -1916,6 +1959,7 @@ fn parse_raster_format(s: &str) -> Result<libff::RasterFormat, String> {
         "bmp" => Ok(libff::RasterFormat::Bmp),
         "tiff" | "tif" => Ok(libff::RasterFormat::Tiff),
         "avif" => Ok(libff::RasterFormat::Avif),
+        "jxr" | "wdp" | "hdp" => Ok(libff::RasterFormat::Jxr),
         other => Err(format!("Unsupported texture output format: {other}")),
     }
 }

@@ -1045,6 +1045,7 @@ pub(crate) fn extract_recommended_settings(
                         "png" => Some(Format::Png),
                         "webp" => Some(Format::Webp),
                         "avif" => Some(Format::Avif),
+                        "jxr" | "wdp" | "hdp" => Some(Format::Jxr),
                         "ico" => Some(Format::Ico),
                         "icns" => Some(Format::Icns),
                         "bmp" => Some(Format::Bmp),

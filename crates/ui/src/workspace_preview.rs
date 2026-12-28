@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::Cell,
     hash::{Hash, Hasher},
     path::PathBuf,
@@ -6,7 +7,6 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -43,7 +43,6 @@ pub(super) enum ScrubTarget {
     Playhead,
     TrimStart,
     TrimEnd,
-    TrimRange,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,8 +164,6 @@ pub(super) struct PreviewState {
     pub split_ratio: f32,
     pub dragging_split: bool,
     pub dragging_timeline: Option<ScrubTarget>,
-    /// `(anchor_time, initial_trim_start, initial_trim_end)` while dragging the middle `[In — Out]` bar.
-    pub trim_range_drag: Option<(f64, f64, f64)>,
     /// Interactive visual crop overlay on the preview stage (syncs live to `settings.crop`).
     pub crop_edit_mode: bool,
     /// Action/Title safe frame (90% / 80%) & rule-of-thirds overlay on the preview stage.
@@ -229,7 +226,6 @@ impl Default for PreviewState {
             split_ratio: 0.5,
             dragging_split: false,
             dragging_timeline: None,
-            trim_range_drag: None,
             crop_edit_mode: false,
             safe_frame: false,
             dragging_crop: None,
@@ -284,9 +280,14 @@ pub(super) fn bmp_bytes_from_bgra(width: u32, height: u32, bgra: &[u8]) -> Optio
     Some(out)
 }
 
-fn apply_channel_view_bgra(width: u32, height: u32, bgra: &[u8], view: ChannelView) -> Vec<u8> {
+fn apply_channel_view_bgra<'a>(
+    width: u32,
+    height: u32,
+    bgra: &'a [u8],
+    view: ChannelView,
+) -> Cow<'a, [u8]> {
     if view == ChannelView::Color {
-        return bgra.to_vec();
+        return Cow::Borrowed(bgra);
     }
     let w = width as usize;
     let h = height as usize;
@@ -342,7 +343,18 @@ fn apply_channel_view_bgra(width: u32, height: u32, bgra: &[u8], view: ChannelVi
             }
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+fn render_image_from_frame_with_svg(
+    frame: &core::libff::PreviewFrame,
+    view: ChannelView,
+    svg_renderer: gpui_kit::SvgRenderer,
+) -> Option<Arc<RenderImage>> {
+    let mapped = apply_channel_view_bgra(frame.width, frame.height, &frame.bgra, view);
+    let bytes = bmp_bytes_from_bgra(frame.width, frame.height, &mapped)?;
+    let image = Image::from_bytes(ImageFormat::Bmp, bytes);
+    image.to_image_data(svg_renderer).ok()
 }
 
 fn render_image_from_frame(
@@ -350,10 +362,53 @@ fn render_image_from_frame(
     view: ChannelView,
     cx: &App,
 ) -> Option<Arc<RenderImage>> {
-    let mapped = apply_channel_view_bgra(frame.width, frame.height, &frame.bgra, view);
-    let bytes = bmp_bytes_from_bgra(frame.width, frame.height, &mapped)?;
-    let image = Image::from_bytes(ImageFormat::Bmp, bytes);
-    image.to_image_data(cx.svg_renderer()).ok()
+    render_image_from_frame_with_svg(frame, view, cx.svg_renderer())
+}
+
+struct RenderedPreviewPair {
+    raw_image: Option<Arc<RenderImage>>,
+    filtered_image: Option<Arc<RenderImage>>,
+    raw_size: (u32, u32),
+    filtered_size: (u32, u32),
+    source_size: (u32, u32),
+    timestamp_seconds: f64,
+}
+
+#[derive(Clone, Copy)]
+struct AudioClockAnchor {
+    loop_epoch: u64,
+    tail_pts: f64,
+    tail_pushed_frames: u64,
+    speed: f64,
+}
+
+#[derive(Default)]
+struct LiveAudioClockState {
+    anchor: Option<AudioClockAnchor>,
+    #[cfg(windows)]
+    wasapi: Option<ffcraft_windows_process::WasapiClock>,
+    sample_rate: u32,
+}
+
+impl LiveAudioClockState {
+    fn sample(&self) -> Option<core::libff::AudioClockSample> {
+        let anchor = self.anchor?;
+        #[cfg(windows)]
+        if let Some(ref clock) = self.wasapi {
+            let rate = self.sample_rate.max(8_000) as f64;
+            let unplayed_frames =
+                (anchor.tail_pushed_frames as f64 - clock.played_frames()).max(0.0);
+            let unplayed_media = (unplayed_frames / rate) * anchor.speed;
+            return Some(core::libff::AudioClockSample {
+                loop_epoch: anchor.loop_epoch,
+                audible_seconds: (anchor.tail_pts - unplayed_media).max(0.0),
+            });
+        }
+        Some(core::libff::AudioClockSample {
+            loop_epoch: anchor.loop_epoch,
+            audible_seconds: anchor.tail_pts.max(0.0),
+        })
+    }
 }
 
 fn has_visual_edits(s: &Settings) -> bool {
@@ -989,15 +1044,21 @@ impl TrialWorkspace {
                                 "svg"
                                     | "icns"
                                     | "ico"
+                                    | "cur"
                                     | "qoi"
                                     | "dds"
                                     | "ktx2"
+                                    | "dxt5lz4"
                                     | "tga"
                                     | "bmp"
                                     | "tiff"
                                     | "tif"
                                     | "avif"
+                                    | "jxr"
+                                    | "wdp"
+                                    | "hdp"
                             ) {
+                                core::ensure_platform_image_decoders();
                                 core::libff::render_raster_preview(p, max_dim)
                                     .map_err(|e| e.to_string())
                             } else {
@@ -1035,27 +1096,117 @@ impl TrialWorkspace {
                             source_bytes,
                             encoded_bytes: None,
                         })
-                    } else if matches!(ext.as_str(), "svg" | "icns" | "ico" | "qoi") {
-                        let frame = core::libff::render_raster_preview(&path, max_dim)
+                    } else if matches!(
+                        ext.as_str(),
+                        "svg"
+                            | "icns"
+                            | "ico"
+                            | "cur"
+                            | "qoi"
+                            | "tga"
+                            | "dds"
+                            | "ktx2"
+                            | "dxt5lz4"
+                            | "jxr"
+                            | "wdp"
+                            | "hdp"
+                    ) {
+                        core::ensure_platform_image_decoders();
+                        let raw = core::libff::render_raster_preview(&path, max_dim)
                             .map_err(|e| e.to_string())?;
                         let source_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
+                        // For image exports, also encode a temporary preview copy so Before/After
+                        // split and real byte-size comparison work natively for JXR/SVG/TGA/DDS/etc.
+                        let mut filtered = raw.clone();
+                        let mut encoded_bytes = None;
+                        if settings.format.mode() == Mode::Image
+                            && !matches!(settings.format, Format::Ico | Format::Icns)
+                        {
+                            let tmp_dir = std::env::temp_dir();
+                            let out_ext = settings.format.extension();
+                            let uniq = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0);
+                            let tmp_out = tmp_dir.join(format!("ffcraft-rprev-{uniq}.{out_ext}"));
+                            let cancel_core = core::Cancellation::default();
+                            if let Ok(core::Outcome::Completed { bytes, .. }) =
+                                core::process_raster_image_native(
+                                    &engine,
+                                    &path,
+                                    &tmp_out,
+                                    &settings,
+                                    &cancel_core,
+                                    |_| {},
+                                )
+                            {
+                                encoded_bytes = Some(bytes);
+                                if let Ok(dec) =
+                                    core::libff::render_raster_preview(&tmp_out, max_dim)
+                                {
+                                    filtered = dec;
+                                }
+                            }
+                            let _ = std::fs::remove_file(&tmp_out);
+                        }
                         Ok(core::libff::PreviewPair {
-                            raw: frame.clone(),
-                            filtered: frame,
+                            raw,
+                            filtered,
                             source_bytes,
-                            encoded_bytes: None,
+                            encoded_bytes,
                         })
                     } else if matches!(
                         settings.format,
-                        Format::Ico | Format::Icns | Format::Avif | Format::Bmp | Format::Tiff
+                        Format::Ico
+                            | Format::Icns
+                            | Format::Avif
+                            | Format::Jxr
+                            | Format::Bmp
+                            | Format::Tiff
+                            | Format::Tga
+                            | Format::Qoi
+                            | Format::Dds
+                            | Format::Ktx2
                     ) {
-                        if let Ok(frame) = core::libff::render_raster_preview(&path, max_dim) {
+                        core::ensure_platform_image_decoders();
+                        if let Ok(raw) = core::libff::render_raster_preview(&path, max_dim) {
                             let source_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
+                            let mut filtered = raw.clone();
+                            let mut encoded_bytes = None;
+                            if !matches!(settings.format, Format::Ico | Format::Icns) {
+                                let tmp_dir = std::env::temp_dir();
+                                let out_ext = settings.format.extension();
+                                let uniq = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_nanos())
+                                    .unwrap_or(0);
+                                let tmp_out =
+                                    tmp_dir.join(format!("ffcraft-rprev-{uniq}.{out_ext}"));
+                                let cancel_core = core::Cancellation::default();
+                                if let Ok(core::Outcome::Completed { bytes, .. }) =
+                                    core::process_raster_image_native(
+                                        &engine,
+                                        &path,
+                                        &tmp_out,
+                                        &settings,
+                                        &cancel_core,
+                                        |_| {},
+                                    )
+                                {
+                                    encoded_bytes = Some(bytes);
+                                    if let Ok(dec) =
+                                        core::libff::render_raster_preview(&tmp_out, max_dim)
+                                    {
+                                        filtered = dec;
+                                    }
+                                }
+                                let _ = std::fs::remove_file(&tmp_out);
+                            }
                             Ok(core::libff::PreviewPair {
-                                raw: frame.clone(),
-                                filtered: frame,
+                                raw,
+                                filtered,
                                 source_bytes,
-                                encoded_bytes: None,
+                                encoded_bytes,
                             })
                         } else {
                             let mut passthrough = settings.clone();
@@ -1169,6 +1320,19 @@ impl TrialWorkspace {
             && (raw_only && self.preview.playback_raw_only
                 || (settings.audio != core::Audio::Remove && settings.format != Format::Gif));
         let audio_done = Arc::new(AtomicBool::new(!want_audio));
+        let live_audio_clock = Arc::new(Mutex::new(LiveAudioClockState {
+            anchor: None,
+            #[cfg(windows)]
+            wasapi: None,
+            sample_rate: 48_000,
+        }));
+        let clock_reader = live_audio_clock.clone();
+        let sync_bridge = want_audio.then(|| {
+            Arc::new(core::libff::PreviewSyncBridge::with_audio_clock(
+                move || clock_reader.lock().ok().and_then(|g| g.sample()),
+            ))
+        });
+
         if want_audio {
             let audio_cancel = core::libff::CancellationToken::default();
             self.preview.audio_cancel = Some(audio_cancel.clone());
@@ -1183,6 +1347,9 @@ impl TrialWorkspace {
             let ab_orig_flag = self.preview.audio_ab_original.clone();
             let flush_flag = self.preview.audio_flush_req.clone();
             let clock_ts = self.preview.audio_clock_ts.clone();
+            let clock_state = live_audio_clock.clone();
+            let bridge_a = sync_bridge.clone();
+            let is_audio_only = kind == PreviewKind::Audio;
             let audio_done_w = audio_done.clone();
             let _ = thread::Builder::new()
                 .name("libff-preview-wasapi".into())
@@ -1190,7 +1357,15 @@ impl TrialWorkspace {
                 .spawn(move || {
                     #[cfg(windows)]
                     let player = ffcraft_windows_process::WasapiPlayer::open(48_000, 2).ok();
+                    #[cfg(windows)]
+                    if let Some(ref p) = player
+                        && let Ok(mut st) = clock_state.lock()
+                    {
+                        st.wasapi = Some(p.clock());
+                        st.sample_rate = p.sample_rate();
+                    }
                     let stop_atomic = Arc::new(AtomicBool::new(false));
+                    let mut current_epoch = 0u64;
                     let _ = core::stream_audio_preview(
                         &engine_a,
                         &path_a,
@@ -1203,8 +1378,46 @@ impl TrialWorkspace {
                                 stop_atomic.store(true, Ordering::Relaxed);
                                 return false;
                             }
-                            if let Ok(mut ts) = clock_ts.lock() {
-                                *ts = Some(chunk.timestamp_seconds);
+                            if chunk.loop_epoch != current_epoch {
+                                // Before starting a new loop iteration, let the tail of the previous
+                                // loop finish draining from the WASAPI buffer cleanly.
+                                #[cfg(windows)]
+                                if current_epoch > 0
+                                    && let Some(ref p) = player
+                                {
+                                    let drain_start = Instant::now();
+                                    while !audio_cancel.is_cancelled()
+                                        && p.buffered_seconds() > 0.025
+                                        && drain_start.elapsed() < Duration::from_millis(600)
+                                    {
+                                        thread::sleep(Duration::from_millis(4));
+                                    }
+                                    if audio_cancel.is_cancelled() {
+                                        stop_atomic.store(true, Ordering::Relaxed);
+                                        return false;
+                                    }
+                                }
+                                current_epoch = chunk.loop_epoch;
+                                if let Some(ref bridge) = bridge_a {
+                                    bridge
+                                        .audio_ready_epoch
+                                        .store(current_epoch, Ordering::Release);
+                                    if !is_audio_only {
+                                        let barrier_start = Instant::now();
+                                        while !audio_cancel.is_cancelled()
+                                            && !bridge.video_ended.load(Ordering::Acquire)
+                                            && bridge.video_ready_epoch.load(Ordering::Acquire)
+                                                < current_epoch
+                                            && barrier_start.elapsed() < Duration::from_millis(1800)
+                                        {
+                                            thread::sleep(Duration::from_millis(4));
+                                        }
+                                        if audio_cancel.is_cancelled() {
+                                            stop_atomic.store(true, Ordering::Relaxed);
+                                            return false;
+                                        }
+                                    }
+                                }
                             }
                             let use_orig = raw_only || ab_orig_flag.load(Ordering::Relaxed);
                             let pcm = if use_orig || chunk.filtered_f32.is_empty() {
@@ -1212,14 +1425,25 @@ impl TrialWorkspace {
                             } else {
                                 &chunk.filtered_f32
                             };
+                            let speed = if use_orig
+                                || settings_a.stream_copy
+                                || !settings_a.speed.is_finite()
+                            {
+                                1.0
+                            } else {
+                                settings_a.speed.clamp(0.25, 4.0)
+                            };
+                            let ch = usize::from(chunk.channels.max(1));
+                            let rate = f64::from(chunk.sample_rate.max(8_000));
                             #[cfg(windows)]
                             if let Some(ref p) = player {
                                 p.set_muted(muted_flag.load(Ordering::Relaxed));
                                 if flush_flag.swap(false, Ordering::Relaxed) {
                                     p.flush();
                                 }
-                                // Keep polling cancel inside push_interleaved_f32 in small slices
-                                let slice_len = 4800 * 2; // 100ms
+                                // Push in 20ms slices for tight A/V clock updates and instant seek/mute response.
+                                let slice_len = 960 * ch;
+                                let mut frames_so_far = 0u64;
                                 for piece in pcm.chunks(slice_len) {
                                     if audio_cancel.is_cancelled() {
                                         stop_atomic.store(true, Ordering::Relaxed);
@@ -1232,38 +1456,87 @@ impl TrialWorkspace {
                                     if !p.push_interleaved_f32(piece, &stop_atomic) {
                                         return false;
                                     }
+                                    frames_so_far += (piece.len() / ch) as u64;
+                                    let tail_pts = chunk.timestamp_seconds
+                                        + (frames_so_far as f64 / rate) * speed;
+                                    let pushed_frames = p.pushed_frames();
+                                    let audible = if let Ok(mut st) = clock_state.lock() {
+                                        st.anchor = Some(AudioClockAnchor {
+                                            loop_epoch: current_epoch,
+                                            tail_pts,
+                                            tail_pushed_frames: pushed_frames,
+                                            speed,
+                                        });
+                                        st.sample().map(|s| s.audible_seconds)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(a_ts) = audible
+                                        && let Ok(mut ts) = clock_ts.lock()
+                                    {
+                                        *ts = Some(a_ts);
+                                    }
                                 }
                             } else {
                                 // Fallback timing if no active Windows audio endpoint exists
-                                let dur_ms =
-                                    (pcm.len() as f64 / (48_000.0 * 2.0) * 1000.0).max(5.0) as u64;
+                                if let Ok(mut st) = clock_state.lock() {
+                                    st.anchor = Some(AudioClockAnchor {
+                                        loop_epoch: current_epoch,
+                                        tail_pts: chunk.timestamp_seconds,
+                                        tail_pushed_frames: 0,
+                                        speed,
+                                    });
+                                }
+                                if let Ok(mut ts) = clock_ts.lock() {
+                                    *ts = Some(chunk.timestamp_seconds);
+                                }
+                                let dur_ms = (pcm.len() as f64 / (rate * ch as f64) * 1000.0)
+                                    .max(5.0) as u64;
                                 thread::sleep(Duration::from_millis(dur_ms.min(60)));
                             }
                             #[cfg(not(windows))]
                             {
                                 let _ = (&muted_flag, &flush_flag, &stop_atomic);
-                                let dur_ms =
-                                    (pcm.len() as f64 / (48_000.0 * 2.0) * 1000.0).max(5.0) as u64;
+                                if let Ok(mut st) = clock_state.lock() {
+                                    st.anchor = Some(AudioClockAnchor {
+                                        loop_epoch: current_epoch,
+                                        tail_pts: chunk.timestamp_seconds,
+                                        tail_pushed_frames: 0,
+                                        speed,
+                                    });
+                                }
+                                if let Ok(mut ts) = clock_ts.lock() {
+                                    *ts = Some(chunk.timestamp_seconds);
+                                }
+                                let dur_ms = (pcm.len() as f64 / (rate * ch as f64) * 1000.0)
+                                    .max(5.0) as u64;
                                 thread::sleep(Duration::from_millis(dur_ms.min(60)));
                             }
                             !audio_cancel.is_cancelled()
                         },
                     );
+                    if let Some(ref bridge) = bridge_a {
+                        bridge.audio_ended.store(true, Ordering::Release);
+                    }
                     audio_done_w.store(true, Ordering::Relaxed);
                 });
         }
 
         if kind == PreviewKind::Audio {
-            let clock_ui = self.preview.audio_clock_ts.clone();
+            let clock_ui = live_audio_clock.clone();
             self.preview.play_task = Some(cx.spawn_in(window, async move |this, cx| {
                 loop {
                     cx.background_executor()
-                        .timer(Duration::from_millis(24))
+                        .timer(Duration::from_millis(20))
                         .await;
                     if cancel.is_cancelled() {
                         break;
                     }
-                    let ts = clock_ui.lock().ok().and_then(|g| *g).unwrap_or(start);
+                    let ts = clock_ui
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.sample().map(|s| s.audible_seconds))
+                        .unwrap_or(start);
                     let done = audio_done.load(Ordering::Relaxed);
                     let keep = this
                         .update_in(cx, |this, _, cx| {
@@ -1288,12 +1561,19 @@ impl TrialWorkspace {
             return;
         }
 
-        // Video streaming worker: bounded channel keeps latency near zero and prevents UI backlog.
-        let (tx, rx) = mpsc::sync_channel::<core::libff::PreviewPair>(3);
+        // Video streaming worker: convert BGRA -> RenderImage OFF the UI main thread and place
+        // the freshest frame in a 1-slot mailbox so UI presentation is a <0.05ms pointer swap.
+        let latest_mailbox: Arc<Mutex<Option<RenderedPreviewPair>>> = Arc::new(Mutex::new(None));
+        let video_done = Arc::new(AtomicBool::new(false));
+        let mailbox_worker = latest_mailbox.clone();
+        let video_done_worker = video_done.clone();
         let cancel_worker = cancel.clone();
+        let svg_renderer = cx.svg_renderer();
+        let channel_view = self.preview.channel_view;
         let stream_opts = core::libff::StreamPreviewOptions {
             raw_only,
             audio_clock: want_audio.then(|| self.preview.audio_clock_ts.clone()),
+            sync_bridge,
         };
         let _ = thread::Builder::new()
             .name("libff-preview-stream".into())
@@ -1312,42 +1592,80 @@ impl TrialWorkspace {
                         if cancel_worker.is_cancelled() {
                             return false;
                         }
-                        match tx.try_send(pair) {
-                            Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
-                            Err(mpsc::TrySendError::Disconnected(_)) => false,
+                        let raw_image = render_image_from_frame_with_svg(
+                            &pair.raw,
+                            channel_view,
+                            svg_renderer.clone(),
+                        );
+                        let filtered_image = if pair.filtered.bgra.is_empty()
+                            || (pair.raw.width == pair.filtered.width
+                                && pair.raw.height == pair.filtered.height
+                                && pair.raw.bgra == pair.filtered.bgra)
+                        {
+                            raw_image.clone()
+                        } else {
+                            render_image_from_frame_with_svg(
+                                &pair.filtered,
+                                channel_view,
+                                svg_renderer.clone(),
+                            )
+                        };
+                        let rendered = RenderedPreviewPair {
+                            raw_image,
+                            filtered_image,
+                            raw_size: (pair.raw.width, pair.raw.height),
+                            filtered_size: (pair.filtered.width, pair.filtered.height),
+                            source_size: (pair.raw.source_width, pair.raw.source_height),
+                            timestamp_seconds: pair.raw.timestamp_seconds,
+                        };
+                        if let Ok(mut slot) = mailbox_worker.lock() {
+                            *slot = Some(rendered);
                         }
+                        !cancel_worker.is_cancelled()
                     },
                 );
+                video_done_worker.store(true, Ordering::Release);
             });
 
         self.preview.play_task = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(10))
+                    .timer(Duration::from_millis(6))
                     .await;
                 if cancel.is_cancelled() {
                     break;
                 }
-                let mut latest = None;
-                let mut disconnected = false;
-                loop {
-                    match rx.try_recv() {
-                        Ok(pair) => latest = Some(pair),
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
+                let latest = latest_mailbox.lock().ok().and_then(|mut g| g.take());
+                let disconnected = video_done.load(Ordering::Acquire);
+                if latest.is_none() && !disconnected {
+                    continue;
                 }
                 let keep = this
                     .update_in(cx, |this, window, cx| {
                         if !this.preview.playing || cancel.is_cancelled() {
                             return false;
                         }
-                        if let Some(pair) = latest {
-                            this.preview.timestamp = pair.raw.timestamp_seconds;
-                            this.apply_preview_pair(&pair, window, cx);
+                        if let Some(rendered) = latest {
+                            this.preview.timestamp = rendered.timestamp_seconds;
+                            let old_raw = this.preview.raw_image.replace_opt(rendered.raw_image);
+                            let old_flt = this
+                                .preview
+                                .filtered_image
+                                .replace_opt(rendered.filtered_image);
+                            let shared = match (&old_raw, &old_flt) {
+                                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                                _ => false,
+                            };
+                            if let Some(old) = old_raw {
+                                let _ = window.drop_image(old);
+                            }
+                            if !shared && let Some(old) = old_flt {
+                                let _ = window.drop_image(old);
+                            }
+                            this.preview.raw_size = rendered.raw_size;
+                            this.preview.filtered_size = rendered.filtered_size;
+                            this.preview.source_size = rendered.source_size;
+                            this.preview.error = None;
                             cx.notify();
                         }
                         if disconnected {
@@ -1996,26 +2314,25 @@ impl TrialWorkspace {
         }
     }
 
-    fn update_timeline_from_pointer(
+    pub(super) fn update_timeline_from_pointer(
         &mut self,
         x: Pixels,
         target: ScrubTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.preview.playing {
+        if target == ScrubTarget::Playhead && self.preview.playing {
             self.stop_playback_stream();
         }
         let slot = usize::from(self.preview_is_theater_open());
         let bounds = self.preview.timeline_bounds[slot].get();
-        let pad = 8.;
-        let w = (f32::from(bounds.size.width) - pad * 2.).max(1.);
+        let w = f32::from(bounds.size.width);
         let dur = self.preview.duration;
         if w <= 10. || dur <= 0.05 {
             return;
         }
-        let frac = ((f32::from(x) - (f32::from(bounds.origin.x) + pad)) / w).clamp(0., 1.) as f64;
-        let t = (frac * dur * 10.).round() / 10.;
+        let frac = ((f32::from(x) - f32::from(bounds.origin.x)) / w).clamp(0., 1.) as f64;
+        let t = (frac * dur * 20.).round() / 20.;
         match target {
             ScrubTarget::Playhead => {
                 self.preview.timestamp = t.clamp(0., (dur - 0.05).max(0.));
@@ -2024,7 +2341,6 @@ impl TrialWorkspace {
                 let end = self.current().trim_end.unwrap_or(dur);
                 let clamped = t.clamp(0., (end - 0.2).max(0.));
                 self.current_mut().trim_start = clamped;
-                self.preview.timestamp = clamped;
                 self.load_editor(window, cx);
             }
             ScrubTarget::TrimEnd => {
@@ -2035,27 +2351,7 @@ impl TrialWorkspace {
                 } else {
                     Some(clamped)
                 };
-                self.preview.timestamp = clamped;
                 self.load_editor(window, cx);
-            }
-            ScrubTarget::TrimRange => {
-                if let Some((anchor_t, orig_start, orig_end)) = self.preview.trim_range_drag {
-                    let span = (orig_end - orig_start).max(0.2);
-                    let delta = t - anchor_t;
-                    let new_start = ((orig_start + delta).clamp(0.0, (dur - span).max(0.0)) * 10.0)
-                        .round()
-                        / 10.0;
-                    let new_end = ((new_start + span).min(dur) * 10.0).round() / 10.0;
-                    let cur = self.current_mut();
-                    cur.trim_start = new_start;
-                    cur.trim_end = if (dur - new_end).abs() < 0.15 {
-                        None
-                    } else {
-                        Some(new_end)
-                    };
-                    self.preview.timestamp = new_start;
-                    self.load_editor(window, cx);
-                }
             }
         }
         cx.notify();
@@ -2821,6 +3117,24 @@ impl TrialWorkspace {
             } else {
                 "trial-preview-stage"
             })
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if let Some(target) = this.preview.dragging_timeline {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.preview.dragging_timeline = None;
+                    } else {
+                        this.update_timeline_from_pointer(ev.position.x, target, window, cx);
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.preview.dragging_timeline.is_some() {
+                        this.preview.dragging_timeline = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .flex()
             .flex_col()
             .gap(if show_body {
@@ -3599,18 +3913,24 @@ impl TrialWorkspace {
                                 } else {
                                     cx.theme().primary
                                 })
-                                .truncate()
-                                .child(if self.english {
-                                    format!(
-                                        "Drag edges to crop · Out {out_w}×{out_h} (T{} B{} L{} R{})",
-                                        crop.top, crop.bottom, crop.left, crop.right
-                                    )
-                                } else {
-                                    format!(
-                                        "拖拽四边手柄调整裁切 · 输出 {out_w}×{out_h} (上{} 下{} 左{} 右{})",
-                                        crop.top, crop.bottom, crop.left, crop.right
-                                    )
-                                }),
+                                .child(super::view::selectable_text(
+                                    if theater {
+                                        "preview-crop-hint-modal"
+                                    } else {
+                                        "preview-crop-hint"
+                                    },
+                                    if self.english {
+                                        format!(
+                                            "Drag edges to crop · Out {out_w}×{out_h} (T{} B{} L{} R{})",
+                                            crop.top, crop.bottom, crop.left, crop.right
+                                        )
+                                    } else {
+                                        format!(
+                                            "拖拽四边手柄调整裁切 · 输出 {out_w}×{out_h} (上{} 下{} 左{} 右{})",
+                                            crop.top, crop.bottom, crop.left, crop.right
+                                        )
+                                    },
+                                )),
                         )
                         .child(
                             div()
@@ -3686,66 +4006,64 @@ impl TrialWorkspace {
                 } else {
                     gpui_kit::Hsla::from(gpui_kit::rgb(0xea580c))
                 };
-                let track_bg = if dark {
-                    white().opacity(0.12)
+                let trim_color = cx.theme().primary;
+                let trim_active_color = if dark {
+                    gpui_kit::Hsla::from(gpui_kit::rgb(0x60a5fa))
                 } else {
-                    gpui_kit::Hsla::from(gpui_kit::rgb(0x4a5d7c)).opacity(0.16)
+                    gpui_kit::Hsla::from(gpui_kit::rgb(0x2563eb))
                 };
+                let track_bg = if dark {
+                    white().opacity(0.10)
+                } else {
+                    gpui_kit::Hsla::from(gpui_kit::rgb(0x4a5d7c)).opacity(0.15)
+                };
+                let dim_mask = if dark {
+                    gpui_kit::black().opacity(0.36)
+                } else {
+                    gpui_kit::Hsla::from(gpui_kit::rgb(0x334155)).opacity(0.12)
+                };
+                let drag_target = self.preview.dragging_timeline;
+                let trim_in_col = if drag_target == Some(ScrubTarget::TrimStart) {
+                    trim_active_color
+                } else {
+                    trim_color
+                };
+                let trim_out_col = if drag_target == Some(ScrubTarget::TrimEnd) {
+                    trim_active_color
+                } else {
+                    trim_color
+                };
+                let trim_frame_col = if matches!(
+                    drag_target,
+                    Some(ScrubTarget::TrimStart | ScrubTarget::TrimEnd)
+                ) {
+                    trim_active_color
+                } else {
+                    trim_color
+                };
+
+                // Unified Precision NLE Trim & Scrub Track:
+                // - Outer wrapper provides 14px horizontal breathing room for outward trim ears
+                //   so handles at 0% and 100% never clip.
+                // - Inner track has `.relative()` and ZERO horizontal padding so `on_prepaint`
+                //   records the exact 0..1 track rectangle (0.0px pointer-to-playhead offset at
+                //   every DPI and UI scale).
+                // - Start ear extends OUTWARD to the left of `in_frac` (`[-12px, 0]`) and End ear
+                //   extends OUTWARD to the right of `out_frac` (`[0, +12px]`), while the Playhead
+                //   cap floats cleanly above the rail (`y = 0..11px`). All controls live on one
+                //   cohesive timeline with zero hit-area overlap.
                 let timeline = div()
                     .id(if theater {
                         "trial-preview-timeline-modal"
                     } else {
                         "trial-preview-timeline"
                     })
-                    .relative()
                     .w_full()
-                    .h(px(34.))
-                    .px(px(8.))
-                    .cursor_pointer()
-                    .on_prepaint(move |bounds, _, _| {
-                        measured_tl.set(bounds);
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            let bounds = this.preview.timeline_bounds[tl_slot].get();
-                            let pad = 8.;
-                            let w = (f32::from(bounds.size.width) - pad * 2.).max(1.);
-                            let rel = ((f32::from(ev.position.x)
-                                - (f32::from(bounds.origin.x) + pad))
-                                / w)
-                                .clamp(0., 1.);
-                            let rel_y = f32::from(ev.position.y) - f32::from(bounds.origin.y);
-                            let cur = this.current();
-                            let d = this.preview.duration.max(0.1);
-                            let in_f = (cur.trim_start / d).clamp(0., 1.) as f32;
-                            let out_f = (cur.trim_end.unwrap_or(d) / d).clamp(0., 1.) as f32;
-                            // Top lane grabs the circular playhead cleanly even when stacked at 0.0s;
-                            // lower track lane grabs In/Out trim brackets or slides the trimmed interval.
-                            let has_active_trim = cur.trim_start > 0.05 || cur.trim_end.is_some();
-                            let target = if rel_y < 14. {
-                                ScrubTarget::Playhead
-                            } else if rel >= in_f - 0.042 && rel <= in_f + 0.020 {
-                                ScrubTarget::TrimStart
-                            } else if rel >= out_f - 0.020 && rel <= out_f + 0.042 {
-                                ScrubTarget::TrimEnd
-                            } else if has_active_trim && rel > in_f + 0.020 && rel < out_f - 0.020 {
-                                let anchor = (rel as f64 * d * 10.0).round() / 10.0;
-                                this.preview.trim_range_drag =
-                                    Some((anchor, cur.trim_start, cur.trim_end.unwrap_or(d)));
-                                ScrubTarget::TrimRange
-                            } else {
-                                ScrubTarget::Playhead
-                            };
-                            this.preview.dragging_timeline = Some(target);
-                            this.update_timeline_from_pointer(ev.position.x, target, window, cx);
-                        }),
-                    )
+                    .px(px(14.))
                     .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                         if let Some(target) = this.preview.dragging_timeline {
                             if ev.pressed_button != Some(MouseButton::Left) {
                                 this.preview.dragging_timeline = None;
-                                this.preview.trim_range_drag = None;
                             } else {
                                 this.update_timeline_from_pointer(
                                     ev.position.x,
@@ -3760,7 +4078,6 @@ impl TrialWorkspace {
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseUpEvent, _, cx| {
                             this.preview.dragging_timeline = None;
-                            this.preview.trim_range_drag = None;
                             cx.notify();
                         }),
                     )
@@ -3769,27 +4086,74 @@ impl TrialWorkspace {
                         cx.listener(|this, _: &MouseUpEvent, _, cx| {
                             if this.preview.dragging_timeline.is_some() {
                                 this.preview.dragging_timeline = None;
-                                this.preview.trim_range_drag = None;
                                 cx.notify();
                             }
                         }),
                     )
                     .child(
-                        // Inner track coordinate space (inset by 8px on each side so 0% and 100% handles never clip).
                         div()
+                            .id(if theater {
+                                "trial-preview-track-modal"
+                            } else {
+                                "trial-preview-track"
+                            })
                             .relative()
-                            .size_full()
+                            .w_full()
+                            .h(px(36.))
+                            .cursor_pointer()
+                            .on_prepaint(move |bounds, _, _| {
+                                measured_tl.set(bounds);
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                    // Clicking anywhere on the main track or above-rail playhead
+                                    // controls ONLY playback progress (exact 0.0px alignment).
+                                    this.preview.dragging_timeline = Some(ScrubTarget::Playhead);
+                                    this.update_timeline_from_pointer(
+                                        ev.position.x,
+                                        ScrubTarget::Playhead,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            // 1. Unified base track groove (y = 16..26, height 10px)
                             .child(
-                                // Base progress groove (lower lane)
                                 div()
                                     .absolute()
                                     .left_0()
                                     .right_0()
-                                    .top(px(20.))
-                                    .h(px(6.))
-                                    .rounded_full()
+                                    .top(px(16.))
+                                    .h(px(10.))
+                                    .rounded(px(4.))
                                     .bg(track_bg)
                                     .overflow_hidden()
+                                    // Subtle dim mask before trim_start
+                                    .when(in_frac > 0.002, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left_0()
+                                                .w(relative(in_frac))
+                                                .bg(dim_mask),
+                                        )
+                                    })
+                                    // Subtle dim mask after trim_end
+                                    .when(out_frac < 0.998, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left(relative(out_frac))
+                                                .right_0()
+                                                .bg(dim_mask),
+                                        )
+                                    })
+                                    // Active kept interval fill [in_frac .. out_frac]
                                     .child(
                                         div()
                                             .absolute()
@@ -3797,97 +4161,209 @@ impl TrialWorkspace {
                                             .bottom_0()
                                             .left(relative(in_frac))
                                             .w(relative((out_frac - in_frac).max(0.004)))
-                                            .rounded_full()
-                                            .bg(cx.theme().primary.opacity(if dark {
-                                                0.55
+                                            .bg(trim_frame_col.opacity(if has_trim {
+                                                if dark { 0.28 } else { 0.22 }
+                                            } else if dark {
+                                                0.16
                                             } else {
-                                                0.48
+                                                0.12
+                                            })),
+                                    )
+                                    // Warm amber playback progress bar aligned to play_frac
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(3.))
+                                            .bottom(px(3.))
+                                            .left_0()
+                                            .w(relative(play_frac))
+                                            .rounded_full()
+                                            .bg(playhead_color.opacity(if dark {
+                                                0.88
+                                            } else {
+                                                0.82
                                             })),
                                     ),
                             )
+                            // 2. Unified top & bottom trim frame rails connecting Start & End ears
                             .child(
-                                // Trim-In bracket handle (sits to the left outer edge of the selected span)
                                 div()
                                     .absolute()
-                                    .top(px(16.))
+                                    .top(px(12.))
+                                    .h(px(18.))
                                     .left(relative(in_frac))
-                                    .ml(gpui_kit::px(-7.))
-                                    .w(gpui_kit::px(7.))
-                                    .h(px(14.))
-                                    .rounded_l(px(4.))
-                                    .rounded_r(px(1.5))
-                                    .bg(cx.theme().primary)
-                                    .border_1()
-                                    .border_color(white().opacity(if dark { 0.45 } else { 0.85 }))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        div()
-                                            .w(px(1.5))
-                                            .h(px(6.))
-                                            .rounded_full()
-                                            .bg(white().opacity(0.85)),
-                                    ),
+                                    .w(relative((out_frac - in_frac).max(0.004)))
+                                    .border_t_2()
+                                    .border_b_2()
+                                    .border_color(trim_frame_col.opacity(if has_trim {
+                                        if dark { 0.86 } else { 0.78 }
+                                    } else if dark {
+                                        0.38
+                                    } else {
+                                        0.34
+                                    })),
                             )
-                            .child(
-                                // Trim-Out bracket handle (sits to the right outer edge of the selected span)
+                            // 3. Outward Left Trim Start Ear (`in_x - 12px .. in_x`)
+                            .child({
+                                let active = drag_target == Some(ScrubTarget::TrimStart);
                                 div()
-                                    .absolute()
-                                    .top(px(16.))
-                                    .left(relative(out_frac))
-                                    .w(gpui_kit::px(7.))
-                                    .h(px(14.))
-                                    .rounded_l(px(1.5))
-                                    .rounded_r(px(4.))
-                                    .bg(cx.theme().primary)
-                                    .border_1()
-                                    .border_color(white().opacity(if dark { 0.45 } else { 0.85 }))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        div()
-                                            .w(px(1.5))
-                                            .h(px(6.))
-                                            .rounded_full()
-                                            .bg(white().opacity(0.85)),
-                                    ),
-                            )
-                            .child(
-                                // Playhead vertical needle (thin contrasting line through track)
-                                div()
+                                    .id(if theater {
+                                        "trial-preview-trim-in-modal"
+                                    } else {
+                                        "trial-preview-trim-in"
+                                    })
                                     .absolute()
                                     .top(px(11.))
+                                    .left(relative(in_frac))
+                                    .ml(px(-12.))
+                                    .w(px(12.))
+                                    .h(px(20.))
+                                    .rounded_l(px(5.))
+                                    .rounded_r(px(1.))
+                                    .bg(trim_in_col)
+                                    .when(active, |el| {
+                                        el.border_1().border_color(white().opacity(0.9))
+                                    })
+                                    .shadow_xs()
+                                    .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.preview.dragging_timeline =
+                                                Some(ScrubTarget::TrimStart);
+                                            this.update_timeline_from_pointer(
+                                                ev.position.x,
+                                                ScrubTarget::TrimStart,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(1.5))
+                                            .h(px(8.))
+                                            .rounded_full()
+                                            .bg(white().opacity(0.92)),
+                                    )
+                            })
+                            // 4. Outward Right Trim End Ear (`out_x .. out_x + 12px`)
+                            .child({
+                                let active = drag_target == Some(ScrubTarget::TrimEnd);
+                                div()
+                                    .id(if theater {
+                                        "trial-preview-trim-out-modal"
+                                    } else {
+                                        "trial-preview-trim-out"
+                                    })
+                                    .absolute()
+                                    .top(px(11.))
+                                    .left(relative(out_frac))
+                                    .w(px(12.))
+                                    .h(px(20.))
+                                    .rounded_r(px(5.))
+                                    .rounded_l(px(1.))
+                                    .bg(trim_out_col)
+                                    .when(active, |el| {
+                                        el.border_1().border_color(white().opacity(0.9))
+                                    })
+                                    .shadow_xs()
+                                    .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.preview.dragging_timeline =
+                                                Some(ScrubTarget::TrimEnd);
+                                            this.update_timeline_from_pointer(
+                                                ev.position.x,
+                                                ScrubTarget::TrimEnd,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(1.5))
+                                            .h(px(8.))
+                                            .rounded_full()
+                                            .bg(white().opacity(0.92)),
+                                    )
+                            })
+                            // 5. Playhead Vertical Needle spanning cleanly through the unified rail
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(9.))
                                     .left(relative(play_frac))
                                     .ml(gpui_kit::px(-1.))
                                     .w(gpui_kit::px(2.))
-                                    .h(px(21.))
-                                    .rounded_full()
-                                    .bg(playhead_color),
-                            )
-                            .child(
-                                // Playhead top circular knob (distinct upper lane, never merges with In/Out brackets)
-                                div()
-                                    .absolute()
-                                    .top(px(1.))
-                                    .left(relative(play_frac))
-                                    .ml(gpui_kit::px(-6.))
-                                    .size(px(12.))
+                                    .h(px(24.))
                                     .rounded_full()
                                     .bg(playhead_color)
-                                    .border_2()
-                                    .border_color(if dark {
-                                        gpui_kit::rgb(0x161a22).into()
+                                    .shadow_xs(),
+                            )
+                            // 6. Playhead Floating Top Cap (above the rail, never overlaps trim ears)
+                            .child({
+                                let active = drag_target == Some(ScrubTarget::Playhead);
+                                div()
+                                    .id(if theater {
+                                        "trial-preview-playhead-cap-modal"
+                                    } else {
+                                        "trial-preview-playhead-cap"
+                                    })
+                                    .absolute()
+                                    .top(px(0.))
+                                    .left(relative(play_frac))
+                                    .ml(px(-5.5))
+                                    .w(px(11.))
+                                    .h(px(11.))
+                                    .rounded_t(px(3.5))
+                                    .rounded_b(px(6.))
+                                    .bg(playhead_color)
+                                    .border_1()
+                                    .border_color(if active {
+                                        white()
+                                    } else if dark {
+                                        gpui_kit::Hsla::from(gpui_kit::rgb(0x161a22))
                                     } else {
                                         white()
                                     })
                                     .shadow_sm()
+                                    .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(div().size(px(3.)).rounded_full().bg(white())),
-                            ),
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.preview.dragging_timeline =
+                                                Some(ScrubTarget::Playhead);
+                                            this.update_timeline_from_pointer(
+                                                ev.position.x,
+                                                ScrubTarget::Playhead,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(1.5))
+                                            .h(px(4.))
+                                            .rounded_full()
+                                            .bg(white().opacity(0.92)),
+                                    )
+                            }),
                     );
 
                 let play_morph = motion::value_curved(
@@ -4105,7 +4581,9 @@ impl TrialWorkspace {
                                     )),
                             )
                             .when(has_trim || (s.speed - 1.0).abs() > 0.005, |el| {
-                                let raw_span = (s.trim_end.unwrap_or(dur) - s.trim_start).max(0.0);
+                                let in_t = s.trim_start.clamp(0.0, dur);
+                                let out_t = s.trim_end.unwrap_or(dur).clamp(in_t, dur);
+                                let raw_span = (out_t - in_t).max(0.0);
                                 let eff_span = if (s.speed - 1.0).abs() > 0.005 {
                                     raw_span / s.speed.clamp(0.25, 4.0)
                                 } else {
@@ -4114,21 +4592,35 @@ impl TrialWorkspace {
                                 let span_label = if (s.speed - 1.0).abs() > 0.005 {
                                     if self.english {
                                         format!(
-                                            "Span {} → {}",
+                                            "{}–{} ({} → {})",
+                                            format_timecode(in_t),
+                                            format_timecode(out_t),
                                             format_timecode(raw_span),
                                             format_timecode(eff_span)
                                         )
                                     } else {
                                         format!(
-                                            "选段 {} → {}",
+                                            "片段 {}–{}（{} → {}）",
+                                            format_timecode(in_t),
+                                            format_timecode(out_t),
                                             format_timecode(raw_span),
                                             format_timecode(eff_span)
                                         )
                                     }
                                 } else if self.english {
-                                    format!("Span {}", format_timecode(raw_span))
+                                    format!(
+                                        "{}–{} ({})",
+                                        format_timecode(in_t),
+                                        format_timecode(out_t),
+                                        format_timecode(raw_span)
+                                    )
                                 } else {
-                                    format!("选段 {}", format_timecode(raw_span))
+                                    format!(
+                                        "片段 {}–{}（{}）",
+                                        format_timecode(in_t),
+                                        format_timecode(out_t),
+                                        format_timecode(raw_span)
+                                    )
                                 };
                                 el.child(
                                     div()
@@ -4245,12 +4737,16 @@ impl TrialWorkspace {
                         .py(Space::TIGHT)
                         .rounded(Radius::CONTROL)
                         .bg(cx.theme().primary.opacity(0.1))
-                        .child(
-                            div()
-                                .caption()
-                                .text_color(cx.theme().foreground)
-                                .child(info_text.clone()),
-                        )
+                        .child(div().caption().text_color(cx.theme().foreground).child(
+                            super::view::selectable_text(
+                                if theater {
+                                    "preview-test-clip-info-modal"
+                                } else {
+                                    "preview-test-clip-info"
+                                },
+                                info_text.clone(),
+                            ),
+                        ))
                         .when_some(clip_path, |el, p| {
                             let p_inapp = p.clone();
                             let clip_has_audio = info.has_audio && s.audio != core::Audio::Remove;
@@ -4304,7 +4800,7 @@ impl TrialWorkspace {
 
             // Smoothly interpolate height from 0 to full natural height during expand/collapse
             let base_height = f32::from(stage_height)
-                + if has_timeline { 78. } else { 0. }
+                + if has_timeline { 96. } else { 0. }
                 + if self.preview.test_clip_info.is_some() {
                     44.
                 } else {

@@ -131,9 +131,21 @@ pub fn probe_native(
             ..MediaInfo::default()
         });
     }
+    crate::ensure_platform_image_decoders();
     if matches!(
         ext.as_str(),
-        "svg" | "icns" | "ico" | "qoi" | "tga" | "dds" | "ktx2" | "dxt5lz4"
+        "svg"
+            | "icns"
+            | "ico"
+            | "cur"
+            | "qoi"
+            | "tga"
+            | "dds"
+            | "ktx2"
+            | "dxt5lz4"
+            | "jxr"
+            | "wdp"
+            | "hdp"
     ) {
         let img = crate::libff::probe_raster_image(path).map_err(|error| error.to_string())?;
         return Ok(MediaInfo {
@@ -293,7 +305,7 @@ fn find_tool(name: &str, key: &str, legacy_key: &str) -> Result<PathBuf> {
     for root in roots {
         let p = root.join(&filename);
         if p.is_file() {
-            return p.canonicalize().map_err(|e| e.to_string());
+            return crate::canonicalize_clean(&p).map_err(|e| e.to_string());
         }
     }
     Err(format!(
@@ -301,6 +313,41 @@ fn find_tool(name: &str, key: &str, legacy_key: &str) -> Result<PathBuf> {
     ))
 }
 pub fn probe(tools: &Tools, path: &Path, cancel: &Cancellation) -> Result<MediaInfo> {
+    crate::ensure_platform_image_decoders();
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "svg"
+            | "icns"
+            | "ico"
+            | "cur"
+            | "qoi"
+            | "tga"
+            | "dds"
+            | "ktx2"
+            | "dxt5lz4"
+            | "jxr"
+            | "wdp"
+            | "hdp"
+    ) {
+        let img = crate::libff::probe_raster_image(path).map_err(|error| error.to_string())?;
+        return Ok(MediaInfo {
+            bytes: img.bytes,
+            width: img.width,
+            height: img.height,
+            has_video: true,
+            format_name: ext,
+            format_long_name: img.format.clone(),
+            video_codec: img.format.to_ascii_lowercase(),
+            icon_sizes: img.icon_sizes,
+            has_alpha: img.has_alpha,
+            ..MediaInfo::default()
+        });
+    }
     let args:Vec<OsString>=["-v","error","-show_entries","format=duration:stream=codec_type,codec_name,width,height,duration,bit_rate:stream_disposition=attached_pic","-of","json"].into_iter().map(Into::into).chain(std::iter::once(path.as_os_str().to_owned())).collect();
     let output = process::run(
         &tools.ffprobe,
@@ -310,6 +357,20 @@ pub fn probe(tools: &Tools, path: &Path, cancel: &Cancellation) -> Result<MediaI
         |_| {},
     )?;
     if !output.success {
+        if let Ok(img) = crate::libff::probe_raster_image(path) {
+            return Ok(MediaInfo {
+                bytes: img.bytes,
+                width: img.width,
+                height: img.height,
+                has_video: true,
+                format_name: ext,
+                format_long_name: img.format.clone(),
+                video_codec: img.format.to_ascii_lowercase(),
+                icon_sizes: img.icon_sizes,
+                has_alpha: img.has_alpha,
+                ..MediaInfo::default()
+            });
+        }
         return Err(format!(
             "ffprobe (exit {:?}): {}",
             output.exit_code, output.stderr
@@ -372,6 +433,89 @@ fn reparse(meta: &fs::Metadata) -> bool {
         meta.file_type().is_symlink()
     }
 }
+/// Returns true when `path` has a file extension accepted in `mode`.
+pub fn is_supported_in_mode(path: &Path, mode: Mode) -> bool {
+    supported(path, mode)
+}
+
+/// Infer the most natural processing `Mode` for a file or folder based on its extension(s).
+/// Returns `None` if the path is not a recognized video, audio, image, or PDF asset.
+pub fn infer_mode_for_path(path: &Path) -> Option<Mode> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if reparse(&meta) {
+            return None;
+        }
+        if meta.is_dir() {
+            let mut counts = [0usize; 4]; // [Media, Audio, Image, Pdf]
+            let mut first: Option<Mode> = None;
+            let mut inspected = 0usize;
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    if inspected >= 64 {
+                        break;
+                    }
+                    let p = entry.path();
+                    if p.is_file() {
+                        inspected += 1;
+                        if let Some(m) = infer_mode_for_extension(&p) {
+                            first.get_or_insert(m);
+                            counts[match m {
+                                Mode::Media => 0,
+                                Mode::Audio => 1,
+                                Mode::Image => 2,
+                                Mode::Pdf => 3,
+                            }] += 1;
+                        }
+                    }
+                }
+            }
+            let max_count = counts.iter().copied().max().unwrap_or(0);
+            if max_count == 0 {
+                return None;
+            }
+            let modes = [Mode::Media, Mode::Audio, Mode::Image, Mode::Pdf];
+            if let Some(f) = first {
+                let f_idx = match f {
+                    Mode::Media => 0,
+                    Mode::Audio => 1,
+                    Mode::Image => 2,
+                    Mode::Pdf => 3,
+                };
+                if counts[f_idx] == max_count {
+                    return Some(f);
+                }
+            }
+            return counts
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, c)| *c)
+                .map(|(i, _)| modes[i]);
+        }
+    }
+    infer_mode_for_extension(path)
+}
+
+fn infer_mode_for_extension(p: &Path) -> Option<Mode> {
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "pdf" {
+        return Some(Mode::Pdf);
+    }
+    if ["mp4", "mkv", "mov", "avi", "webm", "wmv", "flv"].contains(&ext.as_str()) {
+        return Some(Mode::Media);
+    }
+    if ["mp3", "aac", "m4a", "wav", "flac", "ogg", "opus", "wma"].contains(&ext.as_str()) {
+        return Some(Mode::Audio);
+    }
+    if supported(p, Mode::Image) {
+        return Some(Mode::Image);
+    }
+    None
+}
+
 fn supported(p: &Path, mode: Mode) -> bool {
     let ext = p
         .extension()
@@ -380,8 +524,9 @@ fn supported(p: &Path, mode: Mode) -> bool {
         .to_ascii_lowercase();
     match mode {
         Mode::Image => [
-            "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "heic", "heif", "gif", "ico",
-            "icns", "svg", "qoi", "tga", "dds", "ktx2", "dxt5lz4", "avif",
+            "jpg", "jpeg", "jfif", "png", "apng", "webp", "bmp", "tif", "tiff", "heic", "heif",
+            "gif", "ico", "cur", "icns", "svg", "qoi", "tga", "dds", "ktx2", "dxt5lz4", "avif",
+            "jxr", "wdp", "hdp", "jxl", "jp2", "j2k", "exr", "hdr", "psd",
         ]
         .contains(&ext.as_str()),
         Mode::Media | Mode::Audio => [
@@ -390,7 +535,8 @@ fn supported(p: &Path, mode: Mode) -> bool {
         ]
         .contains(&ext.as_str()),
         Mode::Pdf => [
-            "pdf", "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif",
+            "pdf", "jpg", "jpeg", "jfif", "png", "webp", "bmp", "tif", "tiff", "gif", "avif",
+            "jxr", "wdp", "hdp", "heic", "heif", "svg",
         ]
         .contains(&ext.as_str()),
     }
@@ -474,8 +620,7 @@ fn discover_with(
             )));
             continue;
         }
-        match path
-            .canonicalize()
+        match crate::canonicalize_clean(&path)
             .map_err(|e| e.to_string())
             .and_then(|p| read_info(&p).map(|i| (p, i)))
         {
@@ -525,5 +670,49 @@ mod cache_tests {
                 .is_none()
         );
         assert!(cache.get(Path::new("4"), 1, modified).is_some());
+    }
+
+    #[test]
+    fn jxr_and_extended_image_formats_are_supported_and_routed() {
+        for ext in [
+            "jxr", "wdp", "hdp", "jfif", "cur", "jxl", "jp2", "j2k", "exr", "hdr", "psd", "apng",
+        ] {
+            let p = PathBuf::from(format!("sample.{ext}"));
+            assert!(
+                supported(&p, Mode::Image),
+                "expected .{ext} to be supported in Mode::Image"
+            );
+        }
+        for ext in ["jxr", "wdp", "hdp", "avif", "jfif", "heic", "heif", "svg"] {
+            let p = PathBuf::from(format!("page.{ext}"));
+            assert!(
+                supported(&p, Mode::Pdf),
+                "expected .{ext} to be supported in Mode::Pdf"
+            );
+        }
+        let img_settings = crate::Settings::new(Mode::Image);
+        for ext in ["jxr", "wdp", "hdp", "cur"] {
+            assert!(
+                crate::should_use_rust_image_pipeline(
+                    Path::new(&format!("capture.{ext}")),
+                    &img_settings
+                ),
+                "expected .{ext} to route through pure-Rust/WIC raster pipeline"
+            );
+        }
+        assert_eq!(
+            infer_mode_for_path(Path::new("shot.jxr")),
+            Some(Mode::Image)
+        );
+        assert_eq!(
+            infer_mode_for_path(Path::new("clip.mp4")),
+            Some(Mode::Media)
+        );
+        assert_eq!(
+            infer_mode_for_path(Path::new("song.flac")),
+            Some(Mode::Audio)
+        );
+        assert_eq!(infer_mode_for_path(Path::new("doc.pdf")), Some(Mode::Pdf));
+        assert_eq!(infer_mode_for_path(Path::new("readme.txt")), None);
     }
 }

@@ -167,6 +167,11 @@ impl TrialWorkspace {
                 self.text("AVIF · 高压缩", "AVIF · Next-gen"),
             ),
             (
+                Format::Jxr,
+                self.text("JXR · Windows HDR / JPEG XR", "JXR · JPEG XR / Windows HDR"),
+                self.text("JXR · JPEG XR", "JXR · JPEG XR"),
+            ),
+            (
                 Format::Ico,
                 self.text("ICO · Windows 多尺寸图标", "ICO · Windows icon pack"),
                 self.text("ICO · Windows 图标", "ICO · Icon"),

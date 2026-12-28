@@ -721,20 +721,87 @@ pub struct PreviewPair {
     pub encoded_bytes: Option<u64>,
 }
 
+/// Live audio clock sample reported by the audio output backend (e.g., WASAPI).
+#[derive(Clone, Copy, Debug)]
+pub struct AudioClockSample {
+    /// 1-based loop iteration epoch this timestamp belongs to.
+    pub loop_epoch: u64,
+    /// True audible media timestamp currently exiting the speakers (seconds).
+    pub audible_seconds: f64,
+}
+
+/// Coordinates startup, loop boundaries, and true audible master-clock timing
+/// between independent video and audio preview streaming threads.
+#[derive(Default)]
+pub struct PreviewSyncBridge {
+    query_audio_clock: Option<std::sync::Arc<dyn Fn() -> Option<AudioClockSample> + Send + Sync>>,
+    pub video_ready_epoch: std::sync::atomic::AtomicU64,
+    pub audio_ready_epoch: std::sync::atomic::AtomicU64,
+    pub audio_ended: std::sync::atomic::AtomicBool,
+    pub video_ended: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Debug for PreviewSyncBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewSyncBridge")
+            .field(
+                "video_ready_epoch",
+                &self
+                    .video_ready_epoch
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .field(
+                "audio_ready_epoch",
+                &self
+                    .audio_ready_epoch
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .field(
+                "audio_ended",
+                &self.audio_ended.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .field(
+                "video_ended",
+                &self.video_ended.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .finish()
+    }
+}
+
+impl PreviewSyncBridge {
+    pub fn with_audio_clock(
+        query: impl Fn() -> Option<AudioClockSample> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            query_audio_clock: Some(std::sync::Arc::new(query)),
+            video_ready_epoch: std::sync::atomic::AtomicU64::new(0),
+            audio_ready_epoch: std::sync::atomic::AtomicU64::new(0),
+            audio_ended: std::sync::atomic::AtomicBool::new(false),
+            video_ended: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn sample_audio_clock(&self) -> Option<AudioClockSample> {
+        self.query_audio_clock.as_ref().and_then(|f| f())
+    }
+}
+
 /// Options controlling in-process continuous preview streaming (`stream_preview_with_options`).
 #[derive(Clone, Debug, Default)]
 pub struct StreamPreviewOptions {
     /// When `true`, skips FFmpeg filter graphs and second BGRA copy: decodes source directly
     /// through `libswscale` into BGRA and allows smooth playback up to 60fps.
     pub raw_only: bool,
-    /// Optional master audio clock (media seconds) updated by the live WASAPI audio thread.
-    /// `None` inside the mutex indicates audio has not emitted a timestamp yet.
+    /// Optional legacy master audio clock (media seconds) updated by an external audio thread.
     pub audio_clock: Option<std::sync::Arc<std::sync::Mutex<Option<f64>>>>,
+    /// Optional live A/V sync coordinator (startup/loop barrier + hardware-accurate audio clock).
+    pub sync_bridge: Option<std::sync::Arc<PreviewSyncBridge>>,
 }
 
 /// Interleaved stereo `f32` PCM chunk for live WASAPI audio preview (raw + optional filtered).
 #[derive(Clone, Debug)]
 pub struct AudioPreviewChunk {
+    pub loop_epoch: u64,
     pub timestamp_seconds: f64,
     pub sample_rate: u32,
     pub channels: u16,

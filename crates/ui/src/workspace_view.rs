@@ -3,7 +3,9 @@ use crate::design_tokens::{Radius, Space, Surface, WorkspaceText as _, scaled_px
 use crate::input_field::{field_surface, focus_emphasis, input_field, input_field_invalid};
 use crate::motion;
 use crate::ui_button::{self, Treatment, action};
-use gpui_kit::base::{ElementExt as _, ResizeHandleState, TextSelection, TextSelectionScopeId};
+use gpui_kit::base::{
+    ElementExt as _, ResizeHandleState, SelectableText, TextSelection, TextSelectionScopeId,
+};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, TitleBar,
     button::{Button, ButtonCustomVariant, ButtonVariants},
@@ -42,6 +44,164 @@ pub(super) use sheet::WorkspaceSheet;
 type Rect = Bounds<Pixels>;
 type Measured = Rc<Cell<Rect>>;
 use crate::design_tokens::scaled_px as px;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SELECTABLE_BOUNDS: std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(test)]
+pub(in crate::workspace) fn test_selectable_bounds(id: &str) -> Option<Bounds<Pixels>> {
+    TEST_SELECTABLE_BOUNDS.with(|map| map.borrow().get(id).copied())
+}
+
+#[cfg(test)]
+pub(in crate::workspace) fn test_clear_selectable_bounds() {
+    TEST_SELECTABLE_BOUNDS.with(|map| map.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(in crate::workspace) fn test_any_selectable_bounds() -> Option<(String, Bounds<Pixels>)> {
+    TEST_SELECTABLE_BOUNDS.with(|map| {
+        map.borrow()
+            .iter()
+            .find(|(_, b)| b.size.width > px(40.) && b.size.height > px(10.))
+            .map(|(k, b)| (k.clone(), *b))
+    })
+}
+
+struct ReactiveSelectableState {
+    handle: gpui_kit::base::TextSelectionHandle,
+    _refresh_sub: Subscription,
+}
+
+/// Wrapper around `gpui_kit::base::SelectableText` that subscribes `window.refresh()` to
+/// `TextSelectionEvent::SelectionChanged` (missing from `SelectableText::new` in `gpui-base` 0.7.1)
+/// and paints a crisp Windows-style blue selection highlight as the user drags.
+struct ReactiveSelectableText {
+    id: gpui_kit::ElementId,
+    text: gpui_kit::SharedString,
+    inner: Option<SelectableText>,
+}
+
+impl IntoElement for ReactiveSelectableText {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui_kit::Element for ReactiveSelectableText {
+    type RequestLayoutState = <SelectableText as gpui_kit::Element>::RequestLayoutState;
+    type PrepaintState = <SelectableText as gpui_kit::Element>::PrepaintState;
+
+    fn id(&self) -> Option<gpui_kit::ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&gpui_kit::GlobalElementId>,
+        inspector_id: Option<&gpui_kit::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui_kit::LayoutId, Self::RequestLayoutState) {
+        let handle = window.with_element_state(
+            global_id.expect("ReactiveSelectableText requires a stable element id"),
+            |retained: Option<ReactiveSelectableState>, window| {
+                let state = retained.unwrap_or_else(|| {
+                    let handle = gpui_kit::base::TextSelectionHandle::new(self.text.clone(), cx);
+                    let refresh_sub = handle.refresh_window_on_change(window, cx);
+                    ReactiveSelectableState {
+                        handle,
+                        _refresh_sub: refresh_sub,
+                    }
+                });
+                (state.handle.clone(), state)
+            },
+        );
+        let dark = cx.theme().mode.is_dark();
+        let selection_blue = if dark {
+            gpui_kit::Hsla::from(gpui_kit::rgb(0x2b74e8)).opacity(0.46)
+        } else {
+            gpui_kit::Hsla::from(gpui_kit::rgb(0x0078d7)).opacity(0.30)
+        };
+        let mut inner = SelectableText::with_handle(self.id.clone(), handle, self.text.clone())
+            .selection_color(selection_blue);
+        let layout = inner.request_layout(global_id, inspector_id, window, cx);
+        self.inner = Some(inner);
+        layout
+    }
+
+    fn prepaint(
+        &mut self,
+        global_id: Option<&gpui_kit::GlobalElementId>,
+        inspector_id: Option<&gpui_kit::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        #[cfg(test)]
+        TEST_SELECTABLE_BOUNDS.with(|map| {
+            map.borrow_mut().insert(self.id.to_string(), bounds);
+        });
+        self.inner
+            .as_mut()
+            .expect("ReactiveSelectableText::prepaint before request_layout")
+            .prepaint(global_id, inspector_id, bounds, request_layout, window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        global_id: Option<&gpui_kit::GlobalElementId>,
+        inspector_id: Option<&gpui_kit::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner
+            .as_mut()
+            .expect("ReactiveSelectableText::paint before request_layout")
+            .paint(
+                global_id,
+                inspector_id,
+                bounds,
+                request_layout,
+                prepaint,
+                window,
+                cx,
+            );
+    }
+}
+
+/// Read-only text element that users can freely drag-select with the mouse (with live Windows-blue
+/// selection highlight) and copy with Ctrl+C. Inherits typography from its parent container.
+pub(in crate::workspace) fn selectable_text(
+    id: impl Into<gpui_kit::ElementId>,
+    text: impl Into<gpui_kit::SharedString>,
+) -> Div {
+    div().min_w_0().cursor_text().child(ReactiveSelectableText {
+        id: id.into(),
+        text: text.into(),
+        inner: None,
+    })
+}
+
+fn stable_hint_id(prefix: &'static str, text: &str) -> gpui_kit::ElementId {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    gpui_kit::ElementId::NamedInteger(prefix.into(), hasher.finish())
+}
 
 pub(super) fn file_size(bytes: u64) -> String {
     for (unit, divisor) in [("GiB", 1_u64 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)] {
@@ -1402,6 +1562,8 @@ impl TrialWorkspace {
 
     /// Subtle inline preflight hint shown beside parameters affected by container/mode constraints.
     fn inline_preflight_hint(&self, warn: bool, message: impl Into<String>, cx: &App) -> Div {
+        let message = message.into();
+        let hint_id = stable_hint_id("preflight-hint", &message);
         let dark = cx.theme().mode.is_dark();
         let (bg, border, fg) = if warn {
             let c = cx.theme().button_warning;
@@ -1437,7 +1599,7 @@ impl TrialWorkspace {
             .text_size(scaled_px(11.))
             .line_height(scaled_px(15.))
             .text_color(fg)
-            .child(message.into())
+            .child(selectable_text(hint_id, message))
     }
 
     fn compact_field(
@@ -2177,7 +2339,7 @@ impl TrialWorkspace {
                                     |this, _, window, cx| {
                                         this.pick_aux_file(window, cx, |this, path, _, cx| {
                                             this.current_mut().watermark_path =
-                                                path.to_string_lossy().into_owned();
+                                                core::display_path(&path);
                                             cx.notify();
                                         });
                                     },
@@ -3363,7 +3525,7 @@ impl TrialWorkspace {
                                 |this, _, window, cx| {
                                     this.pick_aux_file(window, cx, |this, path, _, cx| {
                                         this.current_mut().external_audio_path =
-                                            path.to_string_lossy().into_owned();
+                                            core::display_path(&path);
                                         cx.notify();
                                     });
                                 },
@@ -3609,7 +3771,7 @@ impl TrialWorkspace {
                                         |this, _, window, cx| {
                                             this.pick_aux_file(window, cx, |this, path, _, cx| {
                                                 this.current_mut().subtitle_burn_in =
-                                                    path.to_string_lossy().into_owned();
+                                                    core::display_path(&path);
                                                 cx.notify();
                                             });
                                         },
@@ -3742,7 +3904,7 @@ impl TrialWorkspace {
                                         this.pick_aux_file(window, cx, |this, path, _, cx| {
                                             let cur = this.current_mut();
                                             cur.subtitle_embed_path =
-                                                path.to_string_lossy().into_owned();
+                                                core::display_path(&path);
                                             cx.notify();
                                         });
                                     })),
@@ -5042,12 +5204,7 @@ impl TrialWorkspace {
                     || (self.mode == Mode::Image
                         && !matches!(
                             s.format,
-                            Format::Bmp
-                                | Format::Tiff
-                                | Format::Tga
-                                | Format::Qoi
-                                | Format::Dds
-                                | Format::Ktx2
+                            Format::Ico | Format::Icns | Format::Dds | Format::Ktx2
                         ))
                 {
                     let mut quality_card =
@@ -5120,8 +5277,15 @@ impl TrialWorkspace {
                             window,
                             cx,
                         ));
-                    } else if s.format == Format::Webp && s.webp_lossless {
-                        // Lossless WebP does not use lossy quality slider.
+                    } else if (s.format == Format::Webp && s.webp_lossless)
+                        || (self.mode == Mode::Image
+                            && matches!(
+                                s.format,
+                                Format::Bmp | Format::Tiff | Format::Tga | Format::Qoi
+                            ))
+                    {
+                        // Lossless image formats do not expose a 1–100 lossy quality knob;
+                        // users still get automatic target-size compression below.
                     } else {
                         let show_crf_chips =
                             s.video_encoding() && matches!(s.goal, Goal::Quality(_));
@@ -5254,16 +5418,172 @@ impl TrialWorkspace {
                                 cx,
                             ));
                         }
-                        if matches!(s.format, Format::Jpeg | Format::Png | Format::Webp) {
-                            quality_card = quality_card.child(self.compact_field(
-                                IMAGE_TARGET,
-                                self.text("体积上限 KiB（0=不限）", "Size limit KiB (0=unlimited)"),
-                                window,
-                                cx,
-                            ));
+                        if !matches!(
+                            s.format,
+                            Format::Ico | Format::Icns | Format::Dds | Format::Ktx2
+                        ) {
+                            let target_input_el = {
+                                let id = Self::field_id(IMAGE_TARGET);
+                                let invalid = self.is_field_invalid(IMAGE_TARGET);
+                                input_field_invalid(
+                                    &self.fields[IMAGE_TARGET],
+                                    id,
+                                    Input::new(&self.fields[IMAGE_TARGET])
+                                        .id(id)
+                                        .accessibility_id(id)
+                                        .aria_label(self.text("目标体积上限", "Target size limit"))
+                                        .disabled(self.busy()),
+                                    !self.busy(),
+                                    invalid,
+                                    window,
+                                    cx,
+                                )
+                            };
+                            let cur_unit = self.image_target_unit;
+                            let unit_btn = |unit: ImageSizeUnit, id: &'static str| {
+                                let active = cur_unit == unit;
+                                ui_button::compact_action(
+                                    id,
+                                    if active {
+                                        Treatment::Primary
+                                    } else {
+                                        Treatment::Secondary
+                                    },
+                                    cx,
+                                )
+                                .caption()
+                                .label(unit.label())
+                                .disabled(self.busy())
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        if this.image_target_unit != unit {
+                                            this.apply_editor(cx);
+                                            this.image_target_unit = unit;
+                                            this.load_editor(window, cx);
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                            };
+                            let target_row = div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .caption()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(self.text(
+                                                    "目标体积上限（自动压缩，0=不限）",
+                                                    "Target size (auto-compress, 0=off)",
+                                                )),
+                                        )
+                                        .when(s.image_target_kib > 0.0, |el| {
+                                            let badge = if s.image_target_kib >= 1024.0 {
+                                                format!("≤ {:.2} MB", s.image_target_kib / 1024.0)
+                                            } else {
+                                                format!("≤ {:.0} KB", s.image_target_kib)
+                                            };
+                                            el.child(
+                                                div()
+                                                    .caption()
+                                                    .text_color(cx.theme().primary)
+                                                    .child(badge),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .min_w_0()
+                                        .child(div().flex_1().min_w_0().child(target_input_el))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.))
+                                                .flex_shrink_0()
+                                                .child(unit_btn(
+                                                    ImageSizeUnit::Kb,
+                                                    "trial-img-target-unit-kb",
+                                                ))
+                                                .child(unit_btn(
+                                                    ImageSizeUnit::Mb,
+                                                    "trial-img-target-unit-mb",
+                                                )),
+                                        ),
+                                )
+                                .child({
+                                    let presets: &[(f64, ImageSizeUnit, &str)] = &[
+                                        (0.0, ImageSizeUnit::Kb, self.text("不限", "Off")),
+                                        (200.0, ImageSizeUnit::Kb, "200 KB"),
+                                        (500.0, ImageSizeUnit::Kb, "500 KB"),
+                                        (1024.0, ImageSizeUnit::Mb, "1 MB"),
+                                        (2048.0, ImageSizeUnit::Mb, "2 MB"),
+                                        (5120.0, ImageSizeUnit::Mb, "5 MB"),
+                                    ];
+                                    let cur_kib = s.image_target_kib;
+                                    let is_lossless = matches!(
+                                        s.format,
+                                        Format::Png
+                                            | Format::Bmp
+                                            | Format::Tiff
+                                            | Format::Tga
+                                            | Format::Qoi
+                                    ) || (s.format == Format::Webp
+                                        && s.webp_lossless);
+                                    let mut bar = div().flex().flex_wrap().gap(px(4.));
+                                    for (idx, (kib, unit, label)) in presets.iter().enumerate() {
+                                        let kib = *kib;
+                                        let unit = *unit;
+                                        let active = (cur_kib - kib).abs() < 0.5;
+                                        bar = bar.child(
+                                            ui_button::compact_action(
+                                                ("trial-img-target-preset", idx),
+                                                if active {
+                                                    Treatment::Primary
+                                                } else {
+                                                    Treatment::Secondary
+                                                },
+                                                cx,
+                                            )
+                                            .caption()
+                                            .label(*label)
+                                            .disabled(self.busy())
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.image_target_unit = unit;
+                                                    {
+                                                        let cur = this.current_mut();
+                                                        cur.image_target_kib = kib;
+                                                        if kib > 0.0 && is_lossless {
+                                                            cur.allow_image_resize = true;
+                                                        }
+                                                    }
+                                                    this.load_editor(window, cx);
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        );
+                                    }
+                                    bar
+                                });
+                            quality_card = quality_card.child(target_row);
                         }
                         let show_allow_resize = s.image_target_kib > 0.
-                            && matches!(s.format, Format::Jpeg | Format::Png | Format::Webp);
+                            && !matches!(
+                                s.format,
+                                Format::Ico | Format::Icns | Format::Dds | Format::Ktx2
+                            );
                         if let Some((prog, alpha, measure)) = motion::collapse_progress(
                             "trial-image-resize-collapse",
                             show_allow_resize,
@@ -6208,7 +6528,7 @@ impl TrialWorkspace {
                                                     {
                                                         let _ = weak.update(cx, |this, cx| {
                                                             this.current_mut().lut_path =
-                                                                first.to_string_lossy().into_owned();
+                                                                core::display_path(&first);
                                                             cx.notify();
                                                         });
                                                     }
@@ -6537,10 +6857,13 @@ impl TrialWorkspace {
                     div()
                         .caption()
                         .text_color(cx.theme().muted_foreground)
-                        .child(self.text(
+                        .child(selectable_text(
+                        "param-streamcopy-picture-hint",
+                        self.text(
                             "流复制（转封装）模式下无法缩放、裁剪或旋转画面。",
                             "Scaling, cropping, and rotation are unavailable during stream copy.",
-                        )),
+                        ),
+                    )),
                 );
             } else {
                 panel = panel.child(self.picture_section(&s, false, window, cx));
@@ -6551,9 +6874,12 @@ impl TrialWorkspace {
                     div()
                         .caption()
                         .text_color(cx.theme().muted_foreground)
-                        .child(self.text(
-                            "流复制（转封装）模式下不应用视频滤镜。",
-                            "Video filters are unavailable during stream copy.",
+                        .child(selectable_text(
+                            "param-streamcopy-filters-hint",
+                            self.text(
+                                "流复制（转封装）模式下不应用视频滤镜。",
+                                "Video filters are unavailable during stream copy.",
+                            ),
                         )),
                 );
             } else {
@@ -6565,9 +6891,12 @@ impl TrialWorkspace {
                     div()
                         .caption()
                         .text_color(cx.theme().muted_foreground)
-                        .child(self.text(
-                            "流复制模式下保留原始视频编码，无需配置编码器参数。",
-                            "Stream copy keeps the original video stream without re-encoding.",
+                        .child(selectable_text(
+                            "param-streamcopy-video-hint",
+                            self.text(
+                                "流复制模式下保留原始视频编码，无需配置编码器参数。",
+                                "Stream copy keeps the original video stream without re-encoding.",
+                            ),
                         )),
                 );
             } else {
@@ -6799,7 +7128,7 @@ impl TrialWorkspace {
         (1. - (self.run_turns(cx) * std::f32::consts::PI).cos()) * 0.5
     }
 
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_section(SettingsSection::Appearance, window, cx);
     }
 
@@ -6991,11 +7320,14 @@ impl SettingsPanel {
                         div()
                             .caption()
                             .text_color(cx.theme().muted_foreground)
-                            .child(if self.english {
-                                "Choose the appearance used by the workspace"
-                            } else {
-                                "选择工作区使用的外观"
-                            }),
+                            .child(selectable_text(
+                                "settings-appearance-desc",
+                                if self.english {
+                                    "Choose the appearance used by the workspace"
+                                } else {
+                                    "选择工作区使用的外观"
+                                },
+                            )),
                     ),
             )
             .child(self.draggable_segments(
@@ -7244,16 +7576,30 @@ impl Render for SettingsPanel {
                 Output => content.child(self.output_content(window, cx)),
                 Activity => content.child(self.activity_content(window, cx)),
                 Cli => content.child(self.cli_content(window, cx)),
-                About => content.child(div().heading().child(concat!("FFCraft ", env!("CARGO_PKG_VERSION"))))
-                    .child(if self.english { "A desktop tool for converting and compressing video, audio and images with the built-in libff engine." } else { "使用内置 libff 引擎转换和压缩视频、音频与图片的桌面工具。" })
-                    .child(if self.english { "Author · brealin" } else { "作者 · brealin" }),
+                About => content
+                    .child(div().heading().child(concat!("FFCraft ", env!("CARGO_PKG_VERSION"))))
+                    .child(selectable_text(
+                        "settings-about-desc",
+                        if self.english {
+                            "A desktop tool for converting and compressing video, audio and images with the built-in libff engine."
+                        } else {
+                            "使用内置 libff 引擎转换和压缩视频、音频与图片的桌面工具。"
+                        },
+                    ))
+                    .child(selectable_text(
+                        "settings-about-author",
+                        if self.english {
+                            "Author · brealin"
+                        } else {
+                            "作者 · brealin"
+                        },
+                    )),
             };
             if !self.feedback.text(self.english).is_empty() {
-                content = content.child(
-                    div()
-                        .caption()
-                        .child(self.feedback.text(self.english).to_owned()),
-                );
+                content = content.child(div().caption().child(selectable_text(
+                    "settings-feedback-text",
+                    self.feedback.text(self.english).to_owned(),
+                )));
             }
         } else {
             content = content.child(if self.english {
@@ -7586,7 +7932,7 @@ impl TrialWorkspace {
             .icon(IconName::FolderOpen)
             .accessibility_id(format!("{id}.{row}"))
             .accessibility_label(label)
-            .tooltip(format!("{label} · {}", path.display()))
+            .tooltip(format!("{label} · {}", core::display_path(&path)))
             .when(!compact, |button| {
                 button
                     .secondary()
@@ -7634,7 +7980,12 @@ impl TrialWorkspace {
                     .text_color(app.theme().muted_foreground)
                     .child(label),
             )
-            .child(div().body_text().whitespace_normal().child(value))
+            .child(
+                div()
+                    .body_text()
+                    .whitespace_normal()
+                    .child(selectable_text(stable_hint_id("detail-path", label), value)),
+            )
     }
     fn detail_item(label: &'static str, value: String, app: &App) -> Div {
         div()
@@ -7651,7 +8002,13 @@ impl TrialWorkspace {
                     .text_color(app.theme().muted_foreground)
                     .child(label),
             )
-            .child(div().body_text().min_w_0().text_ellipsis().child(value))
+            .child(
+                div()
+                    .body_text()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(selectable_text(stable_hint_id("detail-item", label), value)),
+            )
     }
     pub(super) fn open_details(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.open_details_on_tab(id, DetailTab::Overview, window, cx);
@@ -7782,16 +8139,7 @@ impl TrialWorkspace {
         };
         let alpha = 1.0_f32;
         let english = self.english;
-        let clean_display_path = |raw: &str| -> String {
-            if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-                format!(r"\\{unc}")
-            } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-                stripped.to_owned()
-            } else {
-                raw.to_owned()
-            }
-        };
-        let path = clean_display_path(&row.input.to_string_lossy());
+        let path = core::display_path(&row.input);
         let thumbnail = row.thumbnail.clone();
         let info = row.info.clone();
         let included = if row.included {
@@ -8076,11 +8424,9 @@ impl TrialWorkspace {
         let drawer_thumb = self.thumbnail(row, cx);
         let metadata_line = div()
             .w_full()
-            .h(px(16.))
             .caption()
             .text_color(muted)
-            .truncate()
-            .child(summary);
+            .child(selectable_text(("detail-summary-line", id), summary));
 
         let meta_sticky_footer = if active_detail_tab == DetailTab::Metadata {
             self.detail_metadata_footer(id, window, cx)
@@ -8184,7 +8530,7 @@ impl TrialWorkspace {
                                         .gap(Space::TIGHT)
                                         .child(div().min_w_0().flex_1().child(Self::detail_path(
                                             self.text("导出位置", "Export location"),
-                                            clean_display_path(&out_path.to_string_lossy()),
+                                            core::display_path(&out_path),
                                             app,
                                         )))
                                         .when(out_bytes > 0, |r| {
@@ -8310,7 +8656,10 @@ impl TrialWorkspace {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(accent)
                                         .whitespace_normal()
-                                        .child(banner_msg),
+                                        .child(selectable_text(
+                                            ("detail-privacy-banner", id),
+                                            banner_msg,
+                                        )),
                                 ),
                         )
                         .child(
@@ -8621,7 +8970,10 @@ impl TrialWorkspace {
                                     .min_w_0()
                                     .body_text()
                                     .whitespace_normal()
-                                    .child(desc.join(" · ")),
+                                    .child(selectable_text(
+                                        ("detail-audio-track", tr.index),
+                                        desc.join(" · "),
+                                    )),
                             ),
                     );
                 }
@@ -8657,7 +9009,7 @@ impl TrialWorkspace {
                             .rounded(Radius::CONTROL)
                             .bg(app.theme().background.opacity(0.42))
                             .caption()
-                            .child(label),
+                            .child(selectable_text(("detail-sub-track", st.index), label)),
                     );
                 }
                 for (idx, ch) in info.chapters.iter().take(24).enumerate() {
@@ -8673,12 +9025,15 @@ impl TrialWorkspace {
                             .rounded(Radius::CONTROL)
                             .bg(app.theme().background.opacity(0.42))
                             .caption()
-                            .child(format!(
-                                "Ch #{} · {} – {} · {}",
-                                idx + 1,
-                                timecode(ch.start_seconds),
-                                timecode(ch.end_seconds),
-                                ch_title
+                            .child(selectable_text(
+                                ("detail-chapter-row", idx),
+                                format!(
+                                    "Ch #{} · {} – {} · {}",
+                                    idx + 1,
+                                    timecode(ch.start_seconds),
+                                    timecode(ch.end_seconds),
+                                    ch_title
+                                ),
                             )),
                     );
                 }
@@ -8935,11 +9290,21 @@ impl TrialWorkspace {
                             ),
                     )
                 });
+            let details_scope = if self.sheet.is_some() {
+                state.selection_scope
+            } else {
+                TextSelectionScopeId::default()
+            };
             div()
                 .absolute()
                 .inset_0()
-                .child(drawer_box.text_selection_scope(state.selection_scope))
+                .child(drawer_box.text_selection_scope(details_scope))
         } else {
+            let details_scope = if self.sheet.is_some() {
+                state.selection_scope
+            } else {
+                TextSelectionScopeId::default()
+            };
             let lift_y = if reduce_motion {
                 gpui_kit::px(0.)
             } else {
@@ -8959,7 +9324,7 @@ impl TrialWorkspace {
                 .overflow_hidden()
                 .opacity(if source_rect.is_some() { 1.0 } else { progress })
                 .child(full_details_body)
-                .text_selection_scope(state.selection_scope);
+                .text_selection_scope(details_scope);
             div()
                 .absolute()
                 .inset_0()
@@ -9055,11 +9420,12 @@ impl TrialWorkspace {
                     .caption()
                     .text_color(cx.theme().danger)
                     .whitespace_normal()
-                    .child(err.to_owned()),
+                    .child(selectable_text("meta-scrub-error", err.to_owned())),
             );
         }
         if let Some(res) = self.meta_inspector.scrub_result.as_ref() {
-            let clean_path = PathBuf::from(&res.output);
+            let clean_path = core::strip_windows_verbatim(std::path::Path::new(&res.output));
+            let display_out = core::display_path(&clean_path);
             footer = footer.child(
                 div()
                     .flex()
@@ -9076,23 +9442,25 @@ impl TrialWorkspace {
                             .min_w_0()
                             .caption()
                             .text_color(cx.theme().success)
-                            .truncate()
-                            .child(if english {
-                                format!(
-                                    "Scrubbed {} tags ({} → {}) → {}",
-                                    res.removed_count,
-                                    file_size(res.bytes_before),
-                                    file_size(res.bytes_after),
-                                    res.output
-                                )
-                            } else {
-                                format!(
-                                    "已无损清除 {} 项元数据（{} → {}），已导出副本",
-                                    res.removed_count,
-                                    file_size(res.bytes_before),
-                                    file_size(res.bytes_after)
-                                )
-                            }),
+                            .whitespace_normal()
+                            .child(selectable_text(
+                                "meta-scrub-result",
+                                if english {
+                                    format!(
+                                        "Scrubbed {} tags ({} → {}) → {display_out}",
+                                        res.removed_count,
+                                        file_size(res.bytes_before),
+                                        file_size(res.bytes_after),
+                                    )
+                                } else {
+                                    format!(
+                                        "已无损清除 {} 项元数据（{} → {}），已导出至 {display_out}",
+                                        res.removed_count,
+                                        file_size(res.bytes_before),
+                                        file_size(res.bytes_after),
+                                    )
+                                },
+                            )),
                     )
                     .child(self.reveal_button(
                         "meta.reveal-scrubbed",
@@ -9269,7 +9637,7 @@ impl TrialWorkspace {
                     .bg(cx.theme().danger.opacity(0.08))
                     .body_text()
                     .text_color(cx.theme().danger)
-                    .child(err.to_owned()),
+                    .child(selectable_text("meta-inspector-error", err.to_owned())),
             );
         }
 
@@ -9366,13 +9734,10 @@ impl TrialWorkspace {
             detail_parts.push(format!("{}: {cam}", self.text("设备", "Camera")));
         }
         if !detail_parts.is_empty() {
-            summary_strip = summary_strip.child(
-                div()
-                    .caption()
-                    .text_color(muted)
-                    .whitespace_normal()
-                    .child(detail_parts.join("  ·  ")),
-            );
+            summary_strip =
+                summary_strip.child(div().caption().text_color(muted).whitespace_normal().child(
+                    selectable_text("meta-summary-detail", detail_parts.join("  ·  ")),
+                ));
         }
         root = root.child(summary_strip);
 
@@ -9386,9 +9751,12 @@ impl TrialWorkspace {
                     .bg(sub_bg)
                     .caption()
                     .text_color(muted)
-                    .child(self.text(
-                        "该文件当前不包含可识别的 EXIF / GPS / XMP / PDF / 容器标签。",
-                        "No EXIF / GPS / XMP / PDF / container metadata tags were found in this file.",
+                    .child(selectable_text(
+                        "meta-empty-hint",
+                        self.text(
+                            "该文件当前不包含可识别的 EXIF / GPS / XMP / PDF / 容器标签。",
+                            "No EXIF / GPS / XMP / PDF / container metadata tags were found in this file.",
+                        ),
                     )),
             );
         }
@@ -9741,7 +10109,10 @@ impl TrialWorkspace {
                                             .font_family(cx.theme().mono_font_family.clone())
                                             .text_size(px(10.5))
                                             .text_color(muted)
-                                            .child(format!("{} · {}", entry.source, entry.key)),
+                                            .child(selectable_text(
+                                                ("meta-tag-key", idx),
+                                                format!("{} · {}", entry.source, entry.key),
+                                            )),
                                     ),
                             )
                             .child(
@@ -9749,7 +10120,10 @@ impl TrialWorkspace {
                                     .body_text()
                                     .text_color(cx.theme().foreground)
                                     .whitespace_normal()
-                                    .child(entry.value.clone()),
+                                    .child(selectable_text(
+                                        ("meta-tag-val", idx),
+                                        entry.value.clone(),
+                                    )),
                             ),
                     ),
             );
@@ -11722,8 +12096,8 @@ impl TrialWorkspace {
                                 .flex_1()
                                 .caption()
                                 .font_family(cx.theme().mono_font_family.clone())
-                                .truncate()
-                                .child(name),
+                                .whitespace_normal()
+                                .child(selectable_text("trial-output-planned-name", name)),
                         )
                         .child(
                             div()
@@ -11914,7 +12288,7 @@ impl TrialWorkspace {
                             .caption()
                             .text_center()
                             .text_color(cx.theme().muted_foreground)
-                            .child(hint),
+                            .child(selectable_text("trial-stage-empty-hint", hint)),
                     ),
             )
             .child(
@@ -12133,7 +12507,13 @@ impl TrialWorkspace {
                             .text_color(cx.theme().success)
                             .child("ffc>"),
                     )
-                    .child(div().min_w_0().whitespace_normal().child(self.preview(cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(selectable_text("console-cli-preview", self.preview(cx))),
+                    )
                     .into_any_element(),
                 ConsoleTab::McpLog => {
                     if self.mcp_events.is_empty() {
@@ -12142,9 +12522,12 @@ impl TrialWorkspace {
                             .flex_col()
                             .gap(px(4.))
                             .text_color(cx.theme().muted_foreground)
-                            .child(self.text(
-                                "暂无 MCP 调用记录。当 Codex / Claude / Cursor 调用 ffcraft-mcp 工具时，此处实时展示每次请求与输出摘要。",
-                                "No MCP events yet. Tool calls from Codex / Claude / Cursor via `ffcraft-mcp` appear here live.",
+                            .child(selectable_text(
+                                "console-mcp-empty-hint",
+                                self.text(
+                                    "暂无 MCP 调用记录。当 Codex / Claude / Cursor 调用 ffcraft-mcp 工具时，此处实时展示每次请求与输出摘要。",
+                                    "No MCP events yet. Tool calls from Codex / Claude / Cursor via `ffcraft-mcp` appear here live.",
+                                ),
                             ))
                             .into_any_element()
                     } else {
@@ -12152,53 +12535,68 @@ impl TrialWorkspace {
                             .flex()
                             .flex_col()
                             .gap(px(5.))
-                            .children(self.mcp_events.iter().rev().take(40).map(|ev| {
-                                let badge_color = if ev.ok {
-                                    cx.theme().success
-                                } else {
-                                    cx.theme().danger
-                                };
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(
-                                                div()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(badge_color)
-                                                    .child(if ev.ok { "[OK]" } else { "[ERR]" }),
-                                            )
-                                            .child(
-                                                div().text_color(primary_fg).child(ev.tool.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(format!(
-                                                        "{} · {}ms",
-                                                        if ev.client.is_empty() {
-                                                            "MCP"
-                                                        } else {
-                                                            &ev.client
-                                                        },
-                                                        ev.duration_ms
-                                                    )),
-                                            ),
-                                    )
-                                    .when(!ev.output_preview.is_empty(), |el| {
-                                        el.child(
+                            .children(self.mcp_events.iter().rev().take(40).enumerate().map(
+                                |(idx, ev)| {
+                                    let badge_color = if ev.ok {
+                                        cx.theme().success
+                                    } else {
+                                        cx.theme().danger
+                                    };
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.))
+                                        .child(
                                             div()
-                                                .text_color(cx.theme().foreground.opacity(0.82))
-                                                .whitespace_normal()
-                                                .child(ev.output_preview.clone()),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(badge_color)
+                                                        .child(if ev.ok {
+                                                            "[OK]"
+                                                        } else {
+                                                            "[ERR]"
+                                                        }),
+                                                )
+                                                .child(div().text_color(primary_fg).child(
+                                                    selectable_text(
+                                                        ("console-mcp-tool", idx),
+                                                        ev.tool.clone(),
+                                                    ),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(selectable_text(
+                                                            ("console-mcp-meta", idx),
+                                                            format!(
+                                                                "{} · {}ms",
+                                                                if ev.client.is_empty() {
+                                                                    "MCP"
+                                                                } else {
+                                                                    &ev.client
+                                                                },
+                                                                ev.duration_ms
+                                                            ),
+                                                        )),
+                                                ),
                                         )
-                                    })
-                            }))
+                                        .when(!ev.output_preview.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_color(cx.theme().foreground.opacity(0.82))
+                                                    .whitespace_normal()
+                                                    .child(selectable_text(
+                                                        ("console-mcp-out", idx),
+                                                        ev.output_preview.clone(),
+                                                    )),
+                                            )
+                                        })
+                                },
+                            ))
                             .into_any_element()
                     }
                 }
@@ -12206,7 +12604,7 @@ impl TrialWorkspace {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .children(self.terminal_lines.iter().map(|line| {
+                    .children(self.terminal_lines.iter().enumerate().map(|(idx, line)| {
                         let color = match line.kind {
                             TerminalLineKind::Command => cx.theme().success,
                             TerminalLineKind::Success => primary_fg,
@@ -12217,7 +12615,10 @@ impl TrialWorkspace {
                         div()
                             .whitespace_normal()
                             .text_color(color)
-                            .child(line.text.clone())
+                            .child(selectable_text(
+                                ("console-term-line", idx),
+                                line.text.clone(),
+                            ))
                     }))
                     .when(self.terminal_running, |el| {
                         el.child(
@@ -13504,16 +13905,17 @@ impl Render for TrialWorkspace {
         self.sync_preview(window, cx);
         let details = self.details_panel(window, cx);
         let sheet = self.render_sheet(window, cx);
-        // Text selection only participates inside the active scope: route it to the topmost
-        // modal surface (AI assistant / details) so mouse-drag selection + Ctrl+C work there.
-        let selection_scope = if self.sheet.as_ref().is_some_and(|s| s.is_ai_assistant()) {
-            self.ai_assistant.selection_scope
+        // `gpui-component`'s `WindowState::prepare()` activates `TextSelectionScopeId::default()`
+        // on every Root render when no component-owned modal is open. Keep the topmost surface
+        // (sheet / details / workspace) in `default()` and park occluded background surfaces in a
+        // non-default scope so drag selection never wipes on repaint or leaks behind modals.
+        let workspace_scope = if let Some(sheet) = self.sheet.as_ref() {
+            sheet.selection_scope()
         } else if let Some(details) = self.details.as_ref() {
             details.selection_scope
         } else {
             TextSelectionScopeId::default()
         };
-        TextSelection::activate_scope(selection_scope, window, cx);
         let drop_overlay = self.window_drop_overlay(window, cx);
         let wide_amount = motion::value(
             "workspace-breakpoint",
@@ -13537,6 +13939,16 @@ impl Render for TrialWorkspace {
             .id("trial-workspace")
             .key_context("TrialWorkspace")
             .track_focus(&self.focus)
+            .capture_action(
+                cx.listener(|_, _: &gpui_kit::component::input::Copy, window, cx| {
+                    let text = TextSelection::selected_text(window, cx);
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_action(cx.listener(Self::import_files))
             .on_drag_move(cx.listener(Self::note_external_file_drag))
             .on_drop(cx.listener(Self::accept_drop))
@@ -13552,7 +13964,8 @@ impl Render for TrialWorkspace {
             .text_color(cx.theme().foreground)
             .child(self.header(cx))
             .child(body)
-            .child(footer);
+            .child(footer)
+            .text_selection_scope(workspace_scope);
         div()
             .relative()
             .size_full()

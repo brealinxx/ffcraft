@@ -16,6 +16,7 @@ pub fn inspect_metadata(
     path: &Path,
     cancel: &Cancellation,
 ) -> Result<libff::MetadataReport> {
+    crate::ensure_platform_image_decoders();
     cancel.check()?;
     engine
         .inspect_metadata(path)
@@ -32,6 +33,7 @@ pub fn strip_metadata(
     options: libff::MetadataStripOptions,
     cancel: &Cancellation,
 ) -> Result<libff::MetadataStripResult> {
+    crate::ensure_platform_image_decoders();
     cancel.check()?;
     if output.exists() {
         return Err(format!(
@@ -58,6 +60,7 @@ pub fn strip_metadata(
         .map_err(|e| e.to_string())?
         .wait_with(|| cancel.is_cancelled(), |_| {})
         .map_err(|e| e.to_string())?;
+    crate::ensure_platform_image_decoders();
     cancel.check()?;
 
     tmp_path.persist_noclobber(output).map_err(|e| {
@@ -97,14 +100,15 @@ pub fn default_clean_output_path(input: &Path, output_dir: Option<&Path>) -> Res
     Err("无法生成唯一输出文件名 / Could not allocate unique clean filename".into())
 }
 
-/// Returns true when the conversion should run through `libff`'s pure-Rust raster/icon engine
-/// (Windows ICO, Apple ICNS, AVIF, BMP, TIFF, SVG/ICNS/ICO inputs, or alpha-flattened JPEG/WebP).
+/// Returns true when the conversion should run through `libff`'s pure-Rust/WIC raster/icon engine
+/// (Windows ICO, Apple ICNS, AVIF, JXR, BMP, TIFF, TGA, QOI, DDS, KTX2, or WIC/SVG/ICNS/ICO inputs).
 pub fn should_use_rust_image_pipeline(input: &Path, settings: &Settings) -> bool {
     if matches!(
         settings.format,
         Format::Ico
             | Format::Icns
             | Format::Avif
+            | Format::Jxr
             | Format::Bmp
             | Format::Tiff
             | Format::Tga
@@ -125,11 +129,26 @@ pub fn should_use_rust_image_pipeline(input: &Path, settings: &Settings) -> bool
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    // Only route formats that `image` + `resvg` + `gpu_texture` decode natively.
+    // Route formats decoded by `image` + `resvg` + `gpu_texture` + Windows WIC (`.jxr`/`.wdp`/`.hdp`).
     if matches!(
         ext.as_str(),
-        "svg" | "icns" | "ico" | "qoi" | "tga" | "dds" | "ktx2" | "dxt5lz4"
+        "svg"
+            | "icns"
+            | "ico"
+            | "cur"
+            | "qoi"
+            | "tga"
+            | "dds"
+            | "ktx2"
+            | "dxt5lz4"
+            | "jxr"
+            | "wdp"
+            | "hdp"
     ) {
+        // Keep lossy WebP on FFmpeg's libwebp (staged via temp PNG) so lossy quality & target size work.
+        if settings.format == Format::Webp && !settings.webp_lossless {
+            return false;
+        }
         return true;
     }
     // Use pure-Rust pipeline when user explicitly chose an alpha background fill color for opaque targets
@@ -151,6 +170,7 @@ pub fn process_raster_image_native(
     cancel: &Cancellation,
     mut on_progress: impl FnMut(f64),
 ) -> Result<Outcome> {
+    crate::ensure_platform_image_decoders();
     cancel.check()?;
     if output.exists() {
         return Err(format!(
@@ -236,6 +256,7 @@ pub fn process_raster_image_native(
         )
         .map_err(|e| e.to_string())?;
         on_progress(1.0);
+        crate::ensure_platform_image_decoders();
         cancel.check()?;
         if fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0) == 0 {
             return Err("生成的 GPU 压缩纹理文件为空 / Generated GPU texture is empty".into());
@@ -257,6 +278,7 @@ pub fn process_raster_image_native(
         Format::Ico => libff::RasterFormat::Ico,
         Format::Icns => libff::RasterFormat::Icns,
         Format::Avif => libff::RasterFormat::Avif,
+        Format::Jxr => libff::RasterFormat::Jxr,
         Format::Bmp => libff::RasterFormat::Bmp,
         Format::Tiff => libff::RasterFormat::Tiff,
         Format::Tga => libff::RasterFormat::Tga,
@@ -266,20 +288,111 @@ pub fn process_raster_image_native(
         Format::Webp => libff::RasterFormat::Webp,
         _ => return Err("不支持的图像导出格式 / Unsupported raster format".into()),
     };
-    let opts = build_raster_opts(format);
 
-    let result = engine
-        .convert_raster_image(input, &tmp_path, opts)
-        .map_err(|e| e.to_string())?
-        .wait_with(
-            || cancel.is_cancelled(),
-            |p| {
-                if let Some(f) = p.fraction {
-                    on_progress(f);
+    let target_bytes = (settings.image_target_kib > 0.0
+        && !matches!(settings.format, Format::Ico | Format::Icns))
+    .then_some(settings.image_target_kib * 1024.0);
+
+    let final_bytes = if let Some(target) = target_bytes {
+        let lossy = matches!(settings.format, Format::Jpeg | Format::Jxr | Format::Avif);
+        let src_h = libff::probe_raster_image(input)
+            .map(|i| i.height)
+            .unwrap_or(0);
+        let base_h = if settings.max_height == 0 {
+            src_h
+        } else if src_h > 0 {
+            settings.max_height.min(src_h)
+        } else {
+            settings.max_height
+        };
+        let cand_tmp = tempfile::Builder::new()
+            .prefix(".ffcraft-img-cand-")
+            .suffix(&format!(".{ext}"))
+            .tempfile_in(parent)
+            .map_err(|e| e.to_string())?;
+        let cand_path = cand_tmp.into_temp_path();
+        let mut best_bytes = u64::MAX;
+        let mut best_quality = 0i32;
+        let mut attempt = 0u32;
+        let max_q = i32::from(quality.clamp(1, 100));
+
+        for level in 0..6 {
+            cancel.check()?;
+            let mut cur_max_h = (settings.max_height != 0).then_some(settings.max_height);
+            if level > 0 {
+                if !settings.allow_image_resize || base_h <= 128 {
+                    break;
                 }
-            },
-        )
-        .map_err(|e| e.to_string())?;
+                let scaled = ((f64::from(base_h) * 0.75_f64.powi(level)) as u32).max(128);
+                if cur_max_h.is_some_and(|h| scaled >= h) {
+                    break;
+                }
+                cur_max_h = Some(scaled);
+            }
+            let (mut low, mut high) = (1i32, max_q);
+            let mut q = high;
+            for _ in 0..7 {
+                cancel.check()?;
+                attempt += 1;
+                on_progress((f64::from(attempt) / 24.0).min(0.95));
+                let mut opts = build_raster_opts(format);
+                opts.quality = q as u8;
+                opts.max_height = cur_max_h;
+                if settings.format == Format::Png {
+                    opts.png_level = 9;
+                }
+                let res = engine
+                    .convert_raster_image(input, &cand_path, opts)
+                    .map_err(|e| e.to_string())?
+                    .wait_with(|| cancel.is_cancelled(), |_| {})
+                    .map_err(|e| e.to_string())?;
+                if res.bytes == 0 {
+                    return Err("空图片 / Empty image output".into());
+                }
+                let fits = res.bytes as f64 <= target;
+                if (fits && (best_bytes as f64 > target || q > best_quality))
+                    || (best_bytes as f64 > target && res.bytes < best_bytes)
+                {
+                    fs::copy(&cand_path, &tmp_path).map_err(|e| e.to_string())?;
+                    best_bytes = res.bytes;
+                    best_quality = q;
+                }
+                if fits {
+                    low = q + 1;
+                } else {
+                    high = q - 1;
+                }
+                if !lossy || low > high {
+                    break;
+                }
+                q = (low + high) / 2;
+            }
+            if best_bytes as f64 <= target {
+                break;
+            }
+        }
+        on_progress(1.0);
+        if best_bytes == u64::MAX {
+            return Err("自动压缩未能生成有效输出 / Auto-compress produced no output".into());
+        }
+        best_bytes
+    } else {
+        let opts = build_raster_opts(format);
+        let result = engine
+            .convert_raster_image(input, &tmp_path, opts)
+            .map_err(|e| e.to_string())?
+            .wait_with(
+                || cancel.is_cancelled(),
+                |p| {
+                    if let Some(f) = p.fraction {
+                        on_progress(f);
+                    }
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        result.bytes
+    };
+    crate::ensure_platform_image_decoders();
     cancel.check()?;
 
     // Verify output is readable before atomic commit (skip heavy re-decode for AVIF if decoder absent)
@@ -295,9 +408,12 @@ pub fn process_raster_image_native(
             e.error
         )
     })?;
+    let warning = target_bytes
+        .filter(|target| final_bytes as f64 > *target)
+        .map(|_| "未达到目标体积 / Target size exceeded".into());
     Ok(Outcome::Completed {
         output: output.to_path_buf(),
-        bytes: result.bytes,
-        warning: None,
+        bytes: final_bytes,
+        warning,
     })
 }

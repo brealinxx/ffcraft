@@ -978,7 +978,7 @@ fn build_document_from_images(
             Some((idx as f64) / (total as f64)),
             format!("Embedding image {}/{total}", idx + 1),
         ));
-        let img = image::open(path)
+        let img = crate::icons::load_raster_source(path)
             .map_err(|err| Error::invalid_input(format!("无法解码图片: {err}")).with_path(path))?;
         let (img_w, img_h) = img.dimensions();
         if img_w == 0 || img_h == 0 {

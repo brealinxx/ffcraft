@@ -1,9 +1,30 @@
 use std::{
     path::Path,
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
 use ffmpeg_next::{self as av, Rational, codec, format, frame, media};
+
+/// Compute a single shared timeline origin (in seconds) across all video/audio streams of the
+/// container so video and audio PTS values always live on the exact same clock — even when
+/// B-frame edit lists or AAC priming offsets give video and audio different stream `start_time`s.
+fn container_origin(source: &format::context::Input) -> f64 {
+    let mut min_start: Option<f64> = None;
+    for s in source.streams() {
+        let medium = s.parameters().medium();
+        let is_video = medium == media::Type::Video
+            && !s
+                .disposition()
+                .contains(format::stream::Disposition::ATTACHED_PIC);
+        let is_audio = medium == media::Type::Audio;
+        if (is_video || is_audio) && s.start_time() != av::ffi::AV_NOPTS_VALUE {
+            let t = s.start_time() as f64 * f64::from(s.time_base());
+            min_start = Some(min_start.map_or(t, |cur| cur.min(t)));
+        }
+    }
+    min_start.unwrap_or(0.0)
+}
 
 use super::{
     AspectRatio, AudioMixdown, AudioMode, AudioPreviewChunk, AudioWaveformSummary,
@@ -221,11 +242,7 @@ pub(super) fn render_pair(
         .ok_or(av::Error::StreamNotFound)?;
     let video_index = video_stream.index();
     let time_base = video_stream.time_base();
-    let origin = if video_stream.start_time() != av::ffi::AV_NOPTS_VALUE {
-        video_stream.start_time() as f64 * f64::from(time_base)
-    } else {
-        0.
-    };
+    let origin = container_origin(&source);
     let mut ctx = codec::Context::from_parameters(video_stream.parameters())?.decoder();
     ctx.set_packet_time_base(time_base);
     let mut decoder = ctx.video()?;
@@ -777,13 +794,12 @@ pub(super) fn stream_preview(
         .ok_or(av::Error::StreamNotFound)?;
     let video_index = video_stream.index();
     let time_base = video_stream.time_base();
-    let origin = if video_stream.start_time() != av::ffi::AV_NOPTS_VALUE {
-        video_stream.start_time() as f64 * f64::from(time_base)
-    } else {
-        0.
-    };
+    let origin = container_origin(&source);
     let mut ctx = codec::Context::from_parameters(video_stream.parameters())?.decoder();
     ctx.set_packet_time_base(time_base);
+    // Multi-threaded frame decoding prevents 1080p60 / 4K H.264/HEVC/AV1 software decode
+    // from falling behind the live audio clock on multi-core CPUs.
+    ctx.set_threading(av::threading::Config::kind(av::threading::Type::Frame));
     let mut decoder = ctx.video()?;
     let sar = decoder.aspect_ratio();
     let sar = if sar.0 > 0 && sar.1 > 0 {
@@ -796,17 +812,43 @@ pub(super) fn stream_preview(
     let loop_end = end_seconds
         .unwrap_or(duration_seconds)
         .clamp(loop_start + 0.1, duration_seconds.max(loop_start + 0.1));
+    let effective_speed = if !stream_opts.raw_only && !opts.stream_copy && opts.speed.is_finite() {
+        opts.speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
     // Raw-only direct playback supports up to ~60fps; dual-filter comparison caps around ~35fps.
     let min_pts_step = if stream_opts.raw_only {
         0.015_f64
     } else {
         0.028_f64
     };
-    let read_audio_clock = || -> Option<f64> {
+    let sync_bridge = stream_opts.sync_bridge.clone();
+    struct VideoEndedGuard(Option<std::sync::Arc<crate::PreviewSyncBridge>>);
+    impl Drop for VideoEndedGuard {
+        fn drop(&mut self) {
+            if let Some(ref b) = self.0 {
+                b.video_ended.store(true, Ordering::Release);
+            }
+        }
+    }
+    let _video_ended_guard = VideoEndedGuard(sync_bridge.clone());
+
+    let sample_audio = |epoch: u64| -> Option<(u64, f64)> {
+        if let Some(ref bridge) = sync_bridge {
+            if bridge.audio_ended.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(sample) = bridge.sample_audio_clock() {
+                return Some((sample.loop_epoch, sample.audible_seconds));
+            }
+            return None;
+        }
         stream_opts
             .audio_clock
             .as_ref()
             .and_then(|c| c.lock().ok().and_then(|g| *g))
+            .map(|ts| (epoch, ts))
     };
 
     let mut loop_iter = 0usize;
@@ -817,6 +859,7 @@ pub(super) fn stream_preview(
             decoder.flush();
         }
         loop_iter += 1;
+        let epoch = loop_iter as u64;
         let mut graphs: Option<PersistentGraphs> = None;
         let mut raw_scaler: Option<FastRawScaler> = None;
 
@@ -829,6 +872,7 @@ pub(super) fn stream_preview(
 
         let mut base_pts: Option<f64> = None;
         let mut base_wall = Instant::now();
+        let mut last_present_wall = Instant::now();
         let mut last_emitted_pts: Option<f64> = None;
         let mut emitted_any = false;
 
@@ -859,19 +903,25 @@ pub(super) fn stream_preview(
                 base_wall = Instant::now();
                 pts_secs
             });
-            let media_elapsed = (pts_secs - start_pts).max(0.);
+            let media_elapsed = (pts_secs - start_pts).max(0.) / effective_speed;
             let wall_elapsed = base_wall.elapsed().as_secs_f64();
 
-            // Prefer live WASAPI audio master clock when active and within sync window;
-            // otherwise fall back seamlessly to monotonic wall-clock pacing.
-            let audio_ts = read_audio_clock().filter(|a| (pts_secs - *a).abs() < 0.6);
+            // Drop late frames *before* scaling/filtering so heavy 4K or filtered streams
+            // catch back up to the true audible WASAPI master clock immediately.
             if emitted_any {
-                let behind = if let Some(a_ts) = audio_ts {
-                    a_ts - pts_secs > 0.09
-                } else {
-                    wall_elapsed > media_elapsed + 0.12
-                };
-                if behind {
+                if let Some((a_epoch, a_ts)) = sample_audio(epoch) {
+                    if a_epoch > epoch {
+                        return Ok(FrameAction::LoopEnd);
+                    }
+                    if a_epoch == epoch
+                        && a_ts - pts_secs > 0.045
+                        && last_present_wall.elapsed() < Duration::from_millis(400)
+                    {
+                        return Ok(FrameAction::Continue);
+                    }
+                } else if wall_elapsed > media_elapsed + 0.08
+                    && last_present_wall.elapsed() < Duration::from_millis(400)
+                {
                     return Ok(FrameAction::Continue);
                 }
             }
@@ -906,17 +956,73 @@ pub(super) fn stream_preview(
             };
 
             if let Some(pair) = pair_opt {
-                // Re-sample audio master clock right before presenting for tight A/V sync.
-                let fresh_audio = read_audio_clock().filter(|a| (pts_secs - *a).abs() < 0.6);
-                if let Some(a_ts) = fresh_audio {
-                    let lead = pts_secs - a_ts;
-                    if lead > 0.004 {
-                        let wait = Duration::from_secs_f64((lead - 0.002).min(0.25));
-                        if !sleep_cancellable(wait, cancel) {
-                            return Ok(FrameAction::Stop);
+                if !emitted_any {
+                    // Present the first frame of this epoch right away for instant visual feedback,
+                    // then synchronize launch with the WASAPI audio thread so frame #2+ and audio
+                    // advance in lockstep from the exact same millisecond.
+                    last_emitted_pts = Some(pts_secs);
+                    emitted_any = true;
+                    last_present_wall = Instant::now();
+                    if !on_frame(pair) {
+                        return Ok(FrameAction::Stop);
+                    }
+                    if let Some(ref bridge) = sync_bridge {
+                        bridge.video_ready_epoch.store(epoch, Ordering::Release);
+                        let barrier_start = Instant::now();
+                        while !cancel.is_cancelled()
+                            && !bridge.audio_ended.load(Ordering::Acquire)
+                            && bridge.audio_ready_epoch.load(Ordering::Acquire) < epoch
+                            && barrier_start.elapsed() < Duration::from_millis(1800)
+                        {
+                            if !sleep_cancellable(Duration::from_millis(4), cancel) {
+                                return Ok(FrameAction::Stop);
+                            }
                         }
                     }
-                    // Keep wall anchor gently synced in case audio drops out later.
+                    base_pts = Some(pts_secs);
+                    base_wall = Instant::now();
+                    return Ok(FrameAction::Continue);
+                }
+
+                // Pace presentation strictly against the live audible WASAPI master clock.
+                // Re-sample in short increments so pauses, seeks, speed changes, or loop wraps
+                // are reflected within a few milliseconds without any 0.6s drift-abandonment cliff.
+                let mut synced_via_audio = false;
+                let pace_started = Instant::now();
+                loop {
+                    if cancel.is_cancelled() {
+                        return Ok(FrameAction::Stop);
+                    }
+                    match sample_audio(epoch) {
+                        Some((a_epoch, a_ts)) => {
+                            if a_epoch > epoch {
+                                return Ok(FrameAction::LoopEnd);
+                            }
+                            if a_epoch < epoch {
+                                // Audio is still draining the tail of the previous loop iteration.
+                                if pace_started.elapsed() > Duration::from_millis(1200) {
+                                    break;
+                                }
+                                if !sleep_cancellable(Duration::from_millis(5), cancel) {
+                                    return Ok(FrameAction::Stop);
+                                }
+                                continue;
+                            }
+                            synced_via_audio = true;
+                            let lead = (pts_secs - a_ts) / effective_speed;
+                            if lead <= 0.004 || pace_started.elapsed() > Duration::from_secs(3) {
+                                break;
+                            }
+                            let step = Duration::from_secs_f64((lead - 0.002).clamp(0.002, 0.012));
+                            if !sleep_cancellable(step, cancel) {
+                                return Ok(FrameAction::Stop);
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                if synced_via_audio {
+                    // Keep wall anchor gently aligned in case audio ends before video.
                     base_pts = Some(pts_secs);
                     base_wall = Instant::now();
                 } else {
@@ -927,7 +1033,7 @@ pub(super) fn stream_preview(
                     }
                 }
                 last_emitted_pts = Some(pts_secs);
-                emitted_any = true;
+                last_present_wall = Instant::now();
                 if !on_frame(pair) {
                     return Ok(FrameAction::Stop);
                 }
@@ -1285,11 +1391,7 @@ pub(super) fn stream_audio_preview(
         .ok_or(av::Error::StreamNotFound)?;
     let audio_index = audio_stream.index();
     let time_base = audio_stream.time_base();
-    let origin = if audio_stream.start_time() != av::ffi::AV_NOPTS_VALUE {
-        audio_stream.start_time() as f64 * f64::from(time_base)
-    } else {
-        0.
-    };
+    let origin = container_origin(&source);
     let mut ctx = codec::Context::from_parameters(audio_stream.parameters())?.decoder();
     ctx.set_packet_time_base(time_base);
     let mut decoder = ctx.audio()?;
@@ -1346,6 +1448,7 @@ pub(super) fn stream_audio_preview(
             if !raw_f32.is_empty() {
                 emitted_any = true;
                 let chunk = AudioPreviewChunk {
+                    loop_epoch: loop_iter as u64,
                     timestamp_seconds: pts_secs,
                     sample_rate: PREVIEW_AUDIO_RATE,
                     channels: PREVIEW_AUDIO_CHANNELS,
@@ -1432,11 +1535,7 @@ pub(super) fn analyze_audio_preview(
         .ok_or(av::Error::StreamNotFound)?;
     let audio_index = audio_stream.index();
     let time_base = audio_stream.time_base();
-    let origin = if audio_stream.start_time() != av::ffi::AV_NOPTS_VALUE {
-        audio_stream.start_time() as f64 * f64::from(time_base)
-    } else {
-        0.
-    };
+    let origin = container_origin(&source);
     let mut ctx = codec::Context::from_parameters(audio_stream.parameters())?.decoder();
     ctx.set_packet_time_base(time_base);
     let mut decoder = ctx.audio()?;

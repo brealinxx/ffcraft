@@ -28,14 +28,17 @@ impl BatchRows {
                         .min_w_0()
                         .whitespace_normal()
                         .body_text()
-                        .child(input.clone()),
+                        .child(selectable_text(("batch-row-in", index), input.clone())),
                 )
                 .child(
                     div()
                         .min_w_0()
                         .whitespace_normal()
                         .body_text()
-                        .child(description.clone()),
+                        .child(selectable_text(
+                            ("batch-row-desc", index),
+                            description.clone(),
+                        )),
                 )
                 .when(!detail.is_empty(), |row| {
                     row.child(
@@ -44,7 +47,7 @@ impl BatchRows {
                             .whitespace_normal()
                             .caption()
                             .text_color(cx.theme().muted_foreground)
-                            .child(detail.clone()),
+                            .child(selectable_text(("batch-row-detail", index), detail.clone())),
                     )
                 })
                 .into_any_element()
@@ -81,9 +84,14 @@ pub(crate) struct WorkspaceSheet {
     previous: FocusHandle,
     started: Instant,
     closing_from: Option<f32>,
+    selection_scope: TextSelectionScopeId,
 }
 
 impl WorkspaceSheet {
+    pub(in crate::workspace) fn selection_scope(&self) -> TextSelectionScopeId {
+        self.selection_scope
+    }
+
     pub(in crate::workspace) fn is_preview_theater(&self) -> bool {
         matches!(self.content, Content::Preview)
     }
@@ -177,12 +185,19 @@ impl TrialWorkspace {
             .unwrap_or_else(|| self.focus.clone());
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        TextSelection::clear(window, cx);
+        let selection_scope = if matches!(content, Content::AiAssistant) {
+            self.ai_assistant.selection_scope
+        } else {
+            TextSelectionScopeId::new()
+        };
         self.sheet = Some(WorkspaceSheet {
             content,
             focus,
             previous,
             started: cx.background_executor().now(),
             closing_from: None,
+            selection_scope,
         });
         cx.notify();
     }
@@ -204,10 +219,10 @@ impl TrialWorkspace {
                     .unwrap_or_else(|| request.input.with_file_name("FFCraft-output"));
                 let destination =
                     core::output_name(&request.input, &batch.options.pattern, &request.settings)
-                        .map(|name| format!("→ {}", directory.join(name).display()))
+                        .map(|name| format!("→ {}", core::display_path(&directory.join(name))))
                         .unwrap_or_else(|error| error);
                 (
-                    request.input.display().to_string(),
+                    core::display_path(&request.input),
                     destination,
                     self.describe_settings(&request.settings),
                 )
@@ -605,7 +620,7 @@ impl TrialWorkspace {
                         "{} · {} · {}{}",
                         self.text("已完成", "Completed"),
                         file_size(*bytes),
-                        output.display(),
+                        core::display_path(output),
                         warning
                             .as_deref()
                             .map(|w| format!(" · ⚠ {w}"))
@@ -614,7 +629,7 @@ impl TrialWorkspace {
                     Outcome::Failed(error) => format!("{} · {error}", self.text("失败", "Failed")),
                     Outcome::Cancelled => self.text("已中断", "Cancelled").into(),
                 };
-                (input.display().to_string(), description, String::new())
+                (core::display_path(input), description, String::new())
             })
             .collect();
         BatchRows::new(entries)
@@ -811,8 +826,8 @@ impl TrialWorkspace {
                             div()
                                 .caption()
                                 .text_color(cx.theme().muted_foreground)
-                                .truncate()
-                                .child(summary),
+                                .whitespace_normal()
+                                .child(selectable_text(("preset-summary", idx), summary)),
                         ),
                 );
             }
@@ -972,7 +987,7 @@ impl TrialWorkspace {
         };
 
         let mut backends = div().flex().flex_col().gap(px(6.));
-        for dev in &self.hardware_support.devices {
+        for (dev_idx, dev) in self.hardware_support.devices.iter().enumerate() {
             let (title, desc) = match dev.acceleration {
                 core::libff::HardwareAcceleration::Nvenc => (
                     "NVIDIA NVENC",
@@ -1042,7 +1057,7 @@ impl TrialWorkspace {
                                 div()
                                     .caption()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(desc),
+                                    .child(selectable_text(("hw-backend-desc", dev_idx), desc)),
                             ),
                     )
                     .child(
@@ -1141,9 +1156,12 @@ impl TrialWorkspace {
                                         div()
                                             .caption()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(self.text(
-                                                "此标识表示内置 libff 引擎已集成 Windows GPU 硬编码能力（实际加速效果取决于本机显卡驱动及当前选择的编码器）。解码与实时滤镜预览默认使用软件管线以保证 1:1 画质一致。",
-                                                "This badge indicates that the built-in libff engine ships with Windows GPU hardware encoder support (actual acceleration depends on your GPU driver and chosen codec). Decoding and live filter preview run in software for 1:1 WYSIWYG accuracy.",
+                                            .child(selectable_text(
+                                                "hw-overview-desc",
+                                                self.text(
+                                                    "此标识表示内置 libff 引擎已集成 Windows GPU 硬编码能力（实际加速效果取决于本机显卡驱动及当前选择的编码器）。解码与实时滤镜预览默认使用软件管线以保证 1:1 画质一致。",
+                                                    "This badge indicates that the built-in libff engine ships with Windows GPU hardware encoder support (actual acceleration depends on your GPU driver and chosen codec). Decoding and live filter preview run in software for 1:1 WYSIWYG accuracy.",
+                                                ),
                                             )),
                                     )
                                     .child(
@@ -1151,10 +1169,13 @@ impl TrialWorkspace {
                                             .caption()
                                             .pt(px(2.))
                                             .text_color(cx.theme().foreground)
-                                            .child(format!(
-                                                "{}{}",
-                                                self.text("当前任务设置：", "Current task mode: "),
-                                                current_hw_label
+                                            .child(selectable_text(
+                                                "hw-current-mode",
+                                                format!(
+                                                    "{}{}",
+                                                    self.text("当前任务设置：", "Current task mode: "),
+                                                    current_hw_label
+                                                ),
                                             )),
                                     ),
                             )
@@ -1198,9 +1219,12 @@ impl TrialWorkspace {
                                         div()
                                             .caption()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(self.text(
-                                                "• 在「处理参数 → 常用 → 编码器与封装 → 硬件加速」中可随时切换 CPU / 自动 GPU / NVENC / AMF。\n• 选择「自动 GPU」时，引擎会按 NVENC → AMF → MediaFoundation 顺序尝试硬编码；若本机显卡或当前格式不支持，会自动平滑回退到 CPU 软件编码，不会导致任务失败。\n• 建议：追求高画质与更小体积选 CPU（默认）；批量处理大视频追求极速导出选「自动 GPU」。",
-                                                "• Switch between CPU / Auto GPU / NVENC / AMF under Parameters → Main → Encoder & container → Hardware.\n• In Auto GPU mode, libff tries NVENC → AMF → MediaFoundation and safely falls back to CPU software encoding if unsupported.\n• Tip: Use CPU (default) for maximum compression efficiency, or Auto GPU for fast batch exports.",
+                                            .child(selectable_text(
+                                                "hw-fallback-notes",
+                                                self.text(
+                                                    "• 在「处理参数 → 常用 → 编码器与封装 → 硬件加速」中可随时切换 CPU / 自动 GPU / NVENC / AMF。\n• 选择「自动 GPU」时，引擎会按 NVENC → AMF → MediaFoundation 顺序尝试硬编码；若本机显卡或当前格式不支持，会自动平滑回退到 CPU 软件编码，不会导致任务失败。\n• 建议：追求高画质与更小体积选 CPU（默认）；批量处理大视频追求极速导出选「自动 GPU」。",
+                                                    "• Switch between CPU / Auto GPU / NVENC / AMF under Parameters → Main → Encoder & container → Hardware.\n• In Auto GPU mode, libff tries NVENC → AMF → MediaFoundation and safely falls back to CPU software encoding if unsupported.\n• Tip: Use CPU (default) for maximum compression efficiency, or Auto GPU for fast batch exports.",
+                                                ),
                                             )),
                                     ),
                             ),
@@ -1275,13 +1299,16 @@ impl TrialWorkspace {
                     .border_color(card_border)
                     .caption()
                     .text_color(cx.theme().muted_foreground)
-                    .child(self.text(
-                        "暂无活跃会话。启动已接入的 AI 客户端后，实时会话信息会自动显示在这里。",
-                        "No live sessions right now. Start a configured AI client to see live session details here.",
+                    .child(selectable_text(
+                        "mcp-empty-sessions",
+                        self.text(
+                            "暂无活跃会话。启动已接入的 AI 客户端后，实时会话信息会自动显示在这里。",
+                            "No live sessions right now. Start a configured AI client to see live session details here.",
+                        ),
                     )),
             );
         } else {
-            for sess in &overview.sessions {
+            for (sess_idx, sess) in overview.sessions.iter().enumerate() {
                 let busy = sess.state == core::McpSessionState::Busy || sess.active_tool.is_some();
                 let badge_text = if let Some(tool) = sess.active_tool.as_deref() {
                     if self.english {
@@ -1343,7 +1370,10 @@ impl TrialWorkspace {
                                     div()
                                         .caption()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(subtitle),
+                                        .child(selectable_text(
+                                            ("mcp-sess-sub", sess_idx),
+                                            subtitle,
+                                        )),
                                 ),
                         )
                         .child(
@@ -1370,7 +1400,7 @@ impl TrialWorkspace {
         }
 
         let mut clients_col = div().flex().flex_col().gap(px(6.));
-        for client in &overview.clients {
+        for (client_idx, client) in overview.clients.iter().enumerate() {
             clients_col = clients_col.child(
                 div()
                     .flex()
@@ -1400,8 +1430,11 @@ impl TrialWorkspace {
                                 div()
                                     .caption()
                                     .text_color(cx.theme().muted_foreground)
-                                    .truncate()
-                                    .child(client.config_path.display().to_string()),
+                                    .whitespace_normal()
+                                    .child(selectable_text(
+                                        ("mcp-client-path", client_idx),
+                                        core::display_path(&client.config_path),
+                                    )),
                             ),
                     )
                     .child(
@@ -1439,7 +1472,7 @@ impl TrialWorkspace {
             serde_json::to_string_pretty(&serde_json::json!({
                 "mcpServers": {
                     "ffcraft": {
-                        "command": mcp_bin.display().to_string(),
+                        "command": core::display_path(&mcp_bin),
                         "args": []
                     }
                 }
@@ -1511,7 +1544,10 @@ impl TrialWorkspace {
                                                 div()
                                                     .caption()
                                                     .text_color(cx.theme().muted_foreground)
-                                                    .child(status_desc),
+                                                    .child(selectable_text(
+                                                        "mcp-status-desc",
+                                                        status_desc,
+                                                    )),
                                             ),
                                     )
                                     .child(
@@ -1583,13 +1619,18 @@ impl TrialWorkspace {
                                                     .border_color(card_border)
                                                     .caption()
                                                     .text_color(cx.theme().muted_foreground)
-                                                    .child(self.text(
-                                                        "暂无 MCP 调用日志。通过 FFCraft AI 或外部客户端调用工具后，日志将实时显示于此。",
-                                                        "No MCP logs yet. Tool calls from FFCraft AI or external clients appear here live.",
+                                                    .child(selectable_text(
+                                                        "mcp-logs-empty",
+                                                        self.text(
+                                                            "暂无 MCP 调用日志。通过 FFCraft AI 或外部客户端调用工具后，日志将实时显示于此。",
+                                                            "No MCP logs yet. Tool calls from FFCraft AI or external clients appear here live.",
+                                                        ),
                                                     ))
                                             } else {
                                                 let mut log_col = div().flex().flex_col().gap(px(5.));
-                                                for ev in self.mcp_events.iter().rev().take(25) {
+                                                for (ev_idx, ev) in
+                                                    self.mcp_events.iter().rev().take(25).enumerate()
+                                                {
                                                     let badge_color = if ev.ok {
                                                         cx.theme().success
                                                     } else {
@@ -1655,10 +1696,10 @@ impl TrialWorkspace {
                                                                                             .primary,
                                                                                     )
                                                                                     .truncate()
-                                                                                    .child(
-                                                                                        ev.tool
-                                                                                            .clone(),
-                                                                                    ),
+                                                                                    .child(selectable_text(
+                                                                                        ("mcp-ev-tool", ev_idx),
+                                                                                        ev.tool.clone(),
+                                                                                    )),
                                                                             ),
                                                                     )
                                                                     .child(
@@ -1669,9 +1710,12 @@ impl TrialWorkspace {
                                                                                 cx.theme()
                                                                                     .muted_foreground,
                                                                             )
-                                                                            .child(format!(
-                                                                                "{client_name} · {}ms · {ts_label}",
-                                                                                ev.duration_ms
+                                                                            .child(selectable_text(
+                                                                                ("mcp-ev-meta", ev_idx),
+                                                                                format!(
+                                                                                    "{client_name} · {}ms · {ts_label}",
+                                                                                    ev.duration_ms
+                                                                                ),
                                                                             )),
                                                                     ),
                                                             )
@@ -1685,7 +1729,10 @@ impl TrialWorkspace {
                                                                                 .opacity(0.86),
                                                                         )
                                                                         .whitespace_normal()
-                                                                        .child(ev.summary.clone()),
+                                                                        .child(selectable_text(
+                                                                            ("mcp-ev-sum", ev_idx),
+                                                                            ev.summary.clone(),
+                                                                        )),
                                                                 )
                                                             })
                                                             .when(
@@ -1706,10 +1753,11 @@ impl TrialWorkspace {
                                                                                     .muted_foreground,
                                                                             )
                                                                             .whitespace_normal()
-                                                                            .child(
+                                                                            .child(selectable_text(
+                                                                                ("mcp-ev-out", ev_idx),
                                                                                 ev.output_preview
                                                                                     .clone(),
-                                                                            ),
+                                                                            )),
                                                                     )
                                                                 },
                                                             ),
@@ -1866,7 +1914,7 @@ impl TrialWorkspace {
                         .caption()
                         .text_color(cx.theme().foreground)
                         .whitespace_normal()
-                        .child(err),
+                        .child(selectable_text("diag-editor-err", err)),
                 );
             } else {
                 for (field_idx, label, reason) in invalid_fields {
@@ -1899,7 +1947,10 @@ impl TrialWorkspace {
                                             .caption()
                                             .text_color(cx.theme().danger)
                                             .whitespace_normal()
-                                            .child(reason),
+                                            .child(selectable_text(
+                                                ("diag-field-reason", field_idx),
+                                                reason,
+                                            )),
                                     ),
                             )
                             .child(
@@ -2016,7 +2067,7 @@ impl TrialWorkspace {
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_color(cx.theme().danger)
                                 .whitespace_normal()
-                                .child(err),
+                                .child(selectable_text(("diag-row-err", row_id), err)),
                         ),
                 );
             }
@@ -2045,7 +2096,12 @@ impl TrialWorkspace {
                         .text_color(muted)
                         .child(self.text("当前状态与最近消息", "Current status & notice")),
                 )
-                .child(div().body_text().whitespace_normal().child(status_body)),
+                .child(
+                    div()
+                        .body_text()
+                        .whitespace_normal()
+                        .child(selectable_text("diag-status-body", status_body)),
+                ),
         );
 
         div()
@@ -2125,6 +2181,7 @@ impl TrialWorkspace {
         let now = cx.background_executor().now();
         let alpha = sheet.opacity(now);
         if sheet.closing_from.is_some() && alpha <= 0. {
+            TextSelection::clear(window, cx);
             self.sheet.take()?.previous.focus(window, cx);
             if let Some(previous) = self.suspended_sheet.take() {
                 previous.focus.focus(window, cx);
@@ -2219,7 +2276,7 @@ impl TrialWorkspace {
                     .h_full()
                     .overflow_y_scroll()
                     .body_text()
-                    .child(*body)
+                    .child(selectable_text("parameter-help-body", *body))
                     .into_any_element(),
             ),
             Content::Summary => (
@@ -2523,19 +2580,19 @@ impl TrialWorkspace {
                             }
                         },
                     ))
-                    // Native copy for mouse-selected conversation text, even while the prompt
-                    // editor keeps keyboard focus.
-                    .capture_action(cx.listener(
-                        |_, _: &gpui_kit::component::input::Copy, window, cx| {
-                            let text = TextSelection::selected_text(window, cx);
-                            let text = text.trim();
-                            if !text.is_empty() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-                                cx.stop_propagation();
-                            }
-                        },
-                    ))
             })
+            // Native copy for mouse-selected text inside any open sheet (Settings, Diagnostics,
+            // Hardware, MCP, Help, AI Studio, etc.) even while an Input has keyboard focus.
+            .capture_action(
+                cx.listener(|_, _: &gpui_kit::component::input::Copy, window, cx| {
+                    let text = TextSelection::selected_text(window, cx);
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .children(header_row)
             .child(
                 div()
@@ -2548,13 +2605,12 @@ impl TrialWorkspace {
                     .child(content),
             )
             .children(ai_drop_veil);
-        let popup = if is_ai_studio {
-            popup
-                .text_selection_scope(self.ai_assistant.selection_scope)
-                .into_any_element()
-        } else {
-            popup.into_any_element()
-        };
+        // Keep the topmost sheet in `TextSelectionScopeId::default()` so it matches
+        // `gpui-component`'s `WindowState::prepare()` active scope on every frame without
+        // scope ping-pong; the background workspace moves to `sheet.selection_scope` instead.
+        let popup = popup
+            .text_selection_scope(TextSelectionScopeId::default())
+            .into_any_element();
         let blocks_enter_close = matches!(
             sheet.content,
             Content::AiAssistant

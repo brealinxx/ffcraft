@@ -93,6 +93,10 @@ pub(super) fn format_help(format: Format) -> Description {
             "AVIF 是新一代开源高压缩图像格式，同等画质下体积显著小于 JPEG 与 WebP，支持透明通道。",
             "AVIF is a next-gen high-efficiency image format with smaller sizes than JPEG/WebP and alpha support.",
         ),
+        Format::Jxr => (
+            "JPEG XR (.jxr) 是 Windows HDR 截图与专业影像格式，支持有损压缩（质量 1–99）、无损模式（质量 100）与透明通道，可与 JXR 源图同格式互转压缩。",
+            "JPEG XR (.jxr) is the Windows HDR screenshot & photo format supporting lossy quality (1–99), lossless (100), and alpha.",
+        ),
         Format::Ico => (
             "Windows 图标集 (.ico)：将原图/SVG 一键打包为包含 16/24/32/48/64/128/256 px 多分辨率透明帧的标准 Windows 图标。",
             "Windows Icon Pack (.ico): packs 16–256 px multi-resolution PNG frames into one standard Windows icon.",

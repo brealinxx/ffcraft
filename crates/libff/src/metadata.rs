@@ -207,11 +207,15 @@ pub fn inspect_metadata(path: &Path, probe: Option<&ProbeReport>) -> Result<Meta
     };
 
     match ext.as_str() {
-        "jpg" | "jpeg" => {
+        "jpg" | "jpeg" | "jfif" => {
             let bytes = fs::read(path).map_err(|e| Error::io(e.to_string()).with_path(path))?;
             report.format = "JPEG".into();
             report.supports_lossless_strip = true;
             inspect_jpeg(&bytes, &mut report);
+        }
+        "jxr" | "wdp" | "hdp" => {
+            report.format = "JPEG XR".into();
+            report.supports_lossless_strip = false;
         }
         "png" => {
             let bytes = fs::read(path).map_err(|e| Error::io(e.to_string()).with_path(path))?;

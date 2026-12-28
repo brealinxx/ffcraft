@@ -740,12 +740,37 @@ impl Engine {
                 .unwrap_or_default();
             if matches!(
                 ext.as_str(),
-                "jpg" | "jpeg" | "png" | "webp" | "tif" | "tiff" | "pdf"
+                "jpg"
+                    | "jpeg"
+                    | "jfif"
+                    | "png"
+                    | "webp"
+                    | "tif"
+                    | "tiff"
+                    | "pdf"
+                    | "jxr"
+                    | "wdp"
+                    | "hdp"
+                    | "svg"
+                    | "icns"
+                    | "ico"
+                    | "cur"
+                    | "qoi"
+                    | "tga"
+                    | "dds"
+                    | "ktx2"
+                    | "dxt5lz4"
             ) {
                 metadata::inspect_metadata(&path, None)
             } else {
-                let probe = backend.probe(&path, &probe_options, &cancel, &*report)?;
-                metadata::inspect_metadata(&path, Some(&probe))
+                match backend.probe(&path, &probe_options, &cancel, &*report) {
+                    Ok(probe) => metadata::inspect_metadata(&path, Some(&probe)),
+                    Err(err) if icons::probe_raster_image(&path).is_ok() => {
+                        let _ = err;
+                        metadata::inspect_metadata(&path, None)
+                    }
+                    Err(err) => Err(err),
+                }
             }
         })
     }

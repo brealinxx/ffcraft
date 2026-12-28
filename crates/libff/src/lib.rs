@@ -34,16 +34,16 @@ pub use cinema_audio::{
 };
 pub use codec::{CodecCapability, CodecFamily};
 pub use config::{
-    AspectFitMode, AspectRatio, AudioBitDepth, AudioCodecChoice, AudioMixdown, AudioMode,
-    AudioPreviewChunk, AudioTrackSelection, AudioWaveformSummary, BlurRegion, ConcatOptions,
-    ContactSheetOptions, CropMargins, DeinterlaceMode, DenoiseMode, EngineConfig,
+    AspectFitMode, AspectRatio, AudioBitDepth, AudioClockSample, AudioCodecChoice, AudioMixdown,
+    AudioMode, AudioPreviewChunk, AudioTrackSelection, AudioWaveformSummary, BlurRegion,
+    ConcatOptions, ContactSheetOptions, CropMargins, DeinterlaceMode, DenoiseMode, EngineConfig,
     ExternalAudioMode, ExternalAudioTrack, ExtractFramesOptions, ExtractFramesResult,
     ExtractSubtitleFormat, ExtractSubtitleOptions, ExtractedFrame, FrameRateMode, GifPaletteMode,
-    ImagesToVideoOptions, OutputFormat, PerformanceConfig, PreviewFrame, PreviewPair, ProbeOptions,
-    ReverseOptions, SharpenMode, SilenceInterval, SilenceReport, StackAudioSource, StackDirection,
-    StackVideosOptions, StreamPreviewOptions, SubtitleBurnIn, SubtitleMode, TextWatermark,
-    TranscodeOptions, TrimSegmentsOptions, VideoEncoder, VideoRotation, WatermarkOverlay,
-    WatermarkPosition,
+    ImagesToVideoOptions, OutputFormat, PerformanceConfig, PreviewFrame, PreviewPair,
+    PreviewSyncBridge, ProbeOptions, ReverseOptions, SharpenMode, SilenceInterval, SilenceReport,
+    StackAudioSource, StackDirection, StackVideosOptions, StreamPreviewOptions, SubtitleBurnIn,
+    SubtitleMode, TextWatermark, TranscodeOptions, TrimSegmentsOptions, VideoEncoder,
+    VideoRotation, WatermarkOverlay, WatermarkPosition,
 };
 pub use core::EngineIdentity;
 pub use error::{Error, ErrorKind, Result};
@@ -59,9 +59,11 @@ pub use gpu_texture::{
 };
 pub use hardware::{HardwareAcceleration, HardwareDevice, HardwareSupport};
 pub use icons::{
-    DEFAULT_APPLE_ICNS_SIZES, DEFAULT_WINDOWS_ICO_SIZES, IconFitMode, IconOptions, RasterFormat,
-    RasterImageInfo, RasterImageOptions, RasterImageResult, build_apple_icns, build_windows_ico,
-    convert_raster_image, parse_hex_rgb, probe_raster_image, render_raster_preview,
+    DEFAULT_APPLE_ICNS_SIZES, DEFAULT_WINDOWS_ICO_SIZES, ExternalImageDecoder,
+    ExternalImageEncoder, IconFitMode, IconOptions, RasterFormat, RasterImageInfo,
+    RasterImageOptions, RasterImageResult, build_apple_icns, build_windows_ico,
+    convert_raster_image, parse_hex_rgb, probe_raster_image, register_external_image_decoder,
+    register_external_jxr_encoder, render_raster_preview,
 };
 pub use metadata::{
     MetadataCategory, MetadataEntry, MetadataReport, MetadataStripOptions, MetadataStripResult,

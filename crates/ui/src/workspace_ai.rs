@@ -2827,7 +2827,10 @@ impl TrialWorkspace {
                             .body_text()
                             .text_color(cx.theme().foreground)
                             .whitespace_normal()
-                            .child(msg.text.clone()),
+                            .child(selectable_text(
+                                ("ai-user-msg-text", msg_id),
+                                msg.text.clone(),
+                            )),
                     ),
             )
             .child(
@@ -2969,17 +2972,21 @@ impl TrialWorkspace {
                 .collect();
             detail_card =
                 detail_card.child(div().text_size(scaled_px(11.)).text_color(muted).child(
-                    if english {
-                        format!("Inputs: {}", names.join(", "))
-                    } else {
-                        format!("输入文件：{}", names.join("、"))
-                    },
+                    selectable_text(
+                        ("ai-trace-inputs", msg_id),
+                        if english {
+                            format!("Inputs: {}", names.join(", "))
+                        } else {
+                            format!("输入文件：{}", names.join("、"))
+                        },
+                    ),
                 ));
         }
 
         if !trace.mcp_events.is_empty() {
             let mut ev_list = div().flex().flex_col().gap(px(4.));
-            for ev in &trace.mcp_events {
+            for (ev_i, ev) in trace.mcp_events.iter().enumerate() {
+                let ev_key = (msg_id << 8) | (ev_i as u64);
                 ev_list = ev_list.child(
                     div()
                         .px(px(8.))
@@ -3018,7 +3025,10 @@ impl TrialWorkspace {
                                                 .font_family(cx.theme().mono_font_family.clone())
                                                 .text_size(scaled_px(11.))
                                                 .text_color(accent)
-                                                .child(ev.tool.clone()),
+                                                .child(selectable_text(
+                                                    ("ai-trace-ev-tool", ev_key),
+                                                    ev.tool.clone(),
+                                                )),
                                         ),
                                 )
                                 .child(
@@ -3034,7 +3044,10 @@ impl TrialWorkspace {
                                     .text_size(scaled_px(10.5))
                                     .text_color(muted)
                                     .whitespace_normal()
-                                    .child(ev.summary.clone()),
+                                    .child(selectable_text(
+                                        ("ai-trace-ev-sum", ev_key),
+                                        ev.summary.clone(),
+                                    )),
                             )
                         }),
                 );
@@ -3061,7 +3074,10 @@ impl TrialWorkspace {
                     .line_height(scaled_px(16.))
                     .text_color(muted)
                     .whitespace_normal()
-                    .child(trace.process_lines.join("\n")),
+                    .child(selectable_text(
+                        ("ai-trace-proc-text", msg_id),
+                        trace.process_lines.join("\n"),
+                    )),
             );
         }
 
@@ -4368,7 +4384,10 @@ impl TrialWorkspace {
                                     .bg(cx.theme().muted.opacity(0.45))
                                     .text_size(scaled_px(11.))
                                     .text_color(muted)
-                                    .child(msg.text.clone()),
+                                    .child(selectable_text(
+                                        ("ai-sys-msg-text", msg.id),
+                                        msg.text.clone(),
+                                    )),
                             ),
                         );
                     }

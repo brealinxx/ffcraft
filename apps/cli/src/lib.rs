@@ -370,6 +370,7 @@ fn dispatch(args: &[OsString]) -> Result<u8> {
     let token = cancel.clone();
     ctrlc::set_handler(move || token.cancel()).map_err(|e| Failure::new("signal_handler", e, 1))?;
     if command == "probe" {
+        core::ensure_platform_image_decoders();
         if path
             .extension()
             .and_then(|s| s.to_str())
@@ -381,18 +382,53 @@ fn dispatch(args: &[OsString]) -> Result<u8> {
             emit(json!({"version":1,"pdf":pdf}))?;
             return Ok(0);
         }
-        let report = engine
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            ext.as_str(),
+            "svg"
+                | "icns"
+                | "ico"
+                | "cur"
+                | "qoi"
+                | "tga"
+                | "dds"
+                | "ktx2"
+                | "dxt5lz4"
+                | "jxr"
+                | "wdp"
+                | "hdp"
+        ) {
+            let img =
+                libff::probe_raster_image(path).map_err(|e| Failure::new("probe_failed", e, 1))?;
+            emit(json!({"version":1,"image":img}))?;
+            return Ok(0);
+        }
+        match engine
             .probe(path)
             .and_then(|task| task.wait_with(|| cancel.is_cancelled(), |_| {}))
-            .map_err(|e| {
-                if cancel.is_cancelled() {
+        {
+            Ok(report) => {
+                emit(json!({"version":1,"media":report}))?;
+                return Ok(0);
+            }
+            Err(e) => {
+                if !cancel.is_cancelled()
+                    && let Ok(img) = libff::probe_raster_image(path)
+                {
+                    emit(json!({"version":1,"image":img}))?;
+                    return Ok(0);
+                }
+                return Err(if cancel.is_cancelled() {
                     Failure::new("cancelled", e, 130)
                 } else {
                     Failure::new("probe_failed", e, 1)
-                }
-            })?;
-        emit(json!({"version":1,"media":report}))?;
-        return Ok(0);
+                });
+            }
+        }
     }
     let (requests, options) = if command == "convert" {
         job::single(path, &rest[1..])?

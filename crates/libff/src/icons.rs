@@ -6,7 +6,50 @@ use std::{
     fs,
     io::{BufWriter, Cursor, Write},
     path::Path,
+    sync::OnceLock,
 };
+
+/// Optional platform-native raster decoder hook (e.g., Windows WIC for `.jxr`/`.wdp`/`.hdp`
+/// and OS-installed codecs). Returns `Ok((width, height, rgba8, is_hdr))`.
+pub type ExternalImageDecoder = fn(&Path) -> std::result::Result<(u32, u32, Vec<u8>, bool), String>;
+
+/// Optional platform-native raster encoder hook (e.g., Windows WIC for `.jxr` output).
+/// Arguments: `(output_path, width, height, rgba8_pixels, quality_1_to_100)`.
+pub type ExternalImageEncoder = fn(&Path, u32, u32, &[u8], u8) -> std::result::Result<(), String>;
+
+static EXTERNAL_IMAGE_DECODER: OnceLock<ExternalImageDecoder> = OnceLock::new();
+static EXTERNAL_IMAGE_ENCODER_JXR: OnceLock<ExternalImageEncoder> = OnceLock::new();
+
+/// Register a process-wide fallback/native image decoder (kept outside `libff` so `libff`
+/// remains 100% `unsafe_code = forbid` and platform-agnostic).
+pub fn register_external_image_decoder(decoder: ExternalImageDecoder) {
+    let _ = EXTERNAL_IMAGE_DECODER.set(decoder);
+}
+
+/// Register a process-wide native JPEG XR (`.jxr`) image encoder (e.g. Windows WIC).
+pub fn register_external_jxr_encoder(encoder: ExternalImageEncoder) {
+    let _ = EXTERNAL_IMAGE_ENCODER_JXR.set(encoder);
+}
+
+fn try_external_decode(path: &Path) -> Option<Result<DynamicImage>> {
+    let decoder = EXTERNAL_IMAGE_DECODER.get()?;
+    match decoder(path) {
+        Ok((w, h, rgba, _is_hdr)) => {
+            if let Some(buf) = RgbaImage::from_raw(w, h, rgba) {
+                Some(Ok(DynamicImage::ImageRgba8(buf)))
+            } else {
+                Some(Err(Error::invalid_input(
+                    "系统图像解码缓冲区尺寸不匹配 / Platform image buffer size mismatch",
+                )
+                .with_path(path)))
+            }
+        }
+        Err(err) => Some(Err(Error::invalid_input(format!(
+            "系统图像解码失败 / Platform image decode failed: {err}"
+        ))
+        .with_path(path))),
+    }
+}
 
 use image::{
     DynamicImage, GenericImageView, ImageEncoder, ImageFormat, Rgba, RgbaImage,
@@ -81,6 +124,7 @@ pub enum RasterFormat {
     Ico,
     Icns,
     Avif,
+    Jxr,
     Bmp,
     Tiff,
     Tga,
@@ -257,6 +301,7 @@ pub fn probe_raster_image(path: &Path) -> Result<RasterImageInfo> {
     let has_alpha = img.color().has_alpha();
     let format = match ext.as_str() {
         "ico" => "ICO",
+        "cur" => "CUR",
         "avif" => "AVIF",
         "bmp" => "BMP",
         "tif" | "tiff" => "TIFF",
@@ -265,9 +310,17 @@ pub fn probe_raster_image(path: &Path) -> Result<RasterImageInfo> {
         "dds" => "DDS",
         "ktx2" => "KTX2",
         "dxt5lz4" => "LZ4-DXT5",
+        "jxr" | "wdp" | "hdp" => "JPEG XR",
+        "jxl" => "JPEG XL",
+        "jp2" | "j2k" => "JPEG 2000",
+        "heic" | "heif" => "HEIF",
+        "exr" => "OpenEXR",
+        "hdr" => "Radiance HDR",
+        "psd" => "PSD",
+        "apng" => "APNG",
         "png" => "PNG",
         "webp" => "WebP",
-        "jpg" | "jpeg" => "JPEG",
+        "jpg" | "jpeg" | "jfif" => "JPEG",
         "gif" => "GIF",
         _ => "IMAGE",
     }
@@ -419,6 +472,39 @@ pub fn convert_raster_image(
                 .write_image(rgba.as_raw(), w, h, image::ExtendedColorType::Rgba8)
                 .map_err(|e| Error::encode(format!("AVIF 编码失败 / AVIF encode failed: {e}")))?;
             file.flush()
+                .map_err(|e| Error::io(e.to_string()).with_path(output))?;
+            (w, h, Vec::new())
+        }
+        RasterFormat::Jxr => {
+            let encoder = EXTERNAL_IMAGE_ENCODER_JXR.get().ok_or_else(|| {
+                Error::encode(
+                    "当前平台未注册 JPEG XR 编码器 / Native JPEG XR encoder unavailable on this platform",
+                )
+            })?;
+            let rgba = if let Some(bg) = options.background_rgb {
+                DynamicImage::ImageRgb8(flatten_to_rgb(&img, bg)).to_rgba8()
+            } else {
+                img.to_rgba8()
+            };
+            let (w, h) = rgba.dimensions();
+            let tmp_jxr = tempfile::Builder::new()
+                .prefix(".ffcraft-jxr-")
+                .suffix(".jxr")
+                .tempfile_in(parent)
+                .map_err(|e| Error::io(e.to_string()).with_path(parent))?;
+            let tmp_jxr_path = tmp_jxr.into_temp_path();
+            encoder(
+                &tmp_jxr_path,
+                w,
+                h,
+                rgba.as_raw(),
+                options.quality.clamp(1, 100),
+            )
+            .map_err(|e| Error::encode(format!("JXR 编码失败 / JXR encode failed: {e}")))?;
+            let bytes = fs::read(&tmp_jxr_path)
+                .map_err(|e| Error::io(e.to_string()).with_path(&tmp_jxr_path))?;
+            tmp.as_file_mut()
+                .write_all(&bytes)
                 .map_err(|e| Error::io(e.to_string()).with_path(output))?;
             (w, h, Vec::new())
         }
@@ -924,13 +1010,31 @@ fn load_source_image(path: &Path, svg_target_dim: u32) -> Result<DynamicImage> {
         let (rgba, _) = crate::gpu_texture::decode_lz4_dxt5_frame(&data, 0)?;
         return Ok(DynamicImage::ImageRgba8(rgba));
     }
+    if matches!(ext.as_str(), "jxr" | "wdp" | "hdp") {
+        if let Some(res) = try_external_decode(path) {
+            return res;
+        }
+        return Err(Error::invalid_input(
+            "当前平台未注册 JPEG XR (.jxr/.wdp/.hdp) 解码器 / JPEG XR decoder unavailable on this platform",
+        )
+        .with_path(path));
+    }
     let reader = image::ImageReader::open(path)
         .map_err(|e| Error::io(e.to_string()).with_path(path))?
         .with_guessed_format()
         .map_err(|e| Error::io(e.to_string()).with_path(path))?;
-    reader.decode().map_err(|e| {
-        Error::invalid_input(format!("图像解码失败 / Failed to decode image: {e}")).with_path(path)
-    })
+    match reader.decode() {
+        Ok(img) => Ok(img),
+        Err(first_err) => {
+            if let Some(Ok(img)) = try_external_decode(path) {
+                return Ok(img);
+            }
+            Err(Error::invalid_input(format!(
+                "图像解码失败 / Failed to decode image: {first_err}"
+            ))
+            .with_path(path))
+        }
+    }
 }
 
 fn render_svg_file(path: &Path, target_dim: u32) -> Result<DynamicImage> {

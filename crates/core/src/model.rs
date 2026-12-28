@@ -28,6 +28,8 @@ pub enum Format {
     Png,
     Webp,
     Avif,
+    #[serde(alias = "wdp", alias = "hdp")]
+    Jxr,
     Ico,
     Icns,
     Bmp,
@@ -59,6 +61,7 @@ impl Format {
             Self::Png => "png",
             Self::Webp => "webp",
             Self::Avif => "avif",
+            Self::Jxr => "jxr",
             Self::Ico => "ico",
             Self::Icns => "icns",
             Self::Bmp => "bmp",
@@ -76,6 +79,7 @@ impl Format {
             | Self::Png
             | Self::Webp
             | Self::Avif
+            | Self::Jxr
             | Self::Ico
             | Self::Icns
             | Self::Bmp

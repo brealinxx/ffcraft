@@ -112,12 +112,14 @@ fn protected_position(path: &Path) -> Result<PathBuf> {
         .ancestors()
         .find(|p| p.exists())
         .ok_or("Cannot resolve protected input parent")?;
-    let mut resolved = ancestor.canonicalize().map_err(|e| e.to_string())?;
-    for part in absolute
-        .strip_prefix(ancestor)
-        .map_err(|e| e.to_string())?
-        .components()
-    {
+    let mut resolved = crate::canonicalize_clean(ancestor).map_err(|e| e.to_string())?;
+    let clean_ancestor = crate::strip_windows_verbatim(ancestor);
+    let clean_absolute = crate::strip_windows_verbatim(&absolute);
+    let suffix = clean_absolute
+        .strip_prefix(&clean_ancestor)
+        .or_else(|_| absolute.strip_prefix(ancestor))
+        .map_err(|e| e.to_string())?;
+    for part in suffix.components() {
         match part {
             Component::Normal(p) => resolved.push(p),
             Component::ParentDir => {
@@ -163,7 +165,7 @@ pub fn plan(
                 cancel.check()?;
                 let protected = protected.as_ref().map_err(Clone::clone)?;
                 r.settings.validate()?;
-                let input = r.input.canonicalize().map_err(|e| e.to_string())?;
+                let input = crate::canonicalize_clean(&r.input).map_err(|e| e.to_string())?;
                 if !input.is_file() {
                     return Err("Input is not a file".into());
                 }
@@ -377,8 +379,9 @@ fn select_image_output(
         return Err("Invalid image quality".into());
     };
     let target = settings.image_target_kib * 1024.;
-    let png = settings.format == crate::Format::Png;
-    if png {
+    let lossless = settings.format == crate::Format::Png
+        || (settings.format == crate::Format::Webp && settings.webp_lossless);
+    if settings.format == crate::Format::Png {
         settings.png_level = 9;
     }
     let candidate = tempfile::Builder::new()
@@ -394,12 +397,12 @@ fn select_image_output(
     } else {
         settings.max_height.min(info.height)
     };
-    for level in 0..4 {
+    for level in 0..6 {
         if level > 0 {
             if !settings.allow_image_resize || height <= 128 || settings.max_height == 128 {
                 break;
             }
-            settings.max_height = ((f64::from(height) * 0.7_f64.powi(level)) as u32).max(128);
+            settings.max_height = ((f64::from(height) * 0.75_f64.powi(level)) as u32).max(128);
         }
         let (mut low, mut high) = (1, i32::from(max_quality));
         let mut quality = high;
@@ -423,7 +426,7 @@ fn select_image_output(
             } else {
                 high = quality - 1;
             }
-            if png || low > high {
+            if lossless || low > high {
                 break;
             }
             quality = (low + high) / 2;
@@ -614,6 +617,45 @@ fn process_one_native(
     }
     let info = crate::media::probe_native(engine, &plan.request.input, cancel)?;
     let parent = prepare_output(&plan.output)?;
+    // If input is a WIC/SVG/Icon/GPU-texture format that FFmpeg cannot demux directly (e.g., `.jxr`
+    // -> `.jxl` / `.jp2` / `.exr` / `.hdr` or lossy `.webp`), transparently stage a lossless PNG
+    // so every input image format converts cleanly to every FFmpeg output image format.
+    let in_ext = plan
+        .request
+        .input
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let _staged_png: Option<tempfile::TempPath> = if matches!(
+        in_ext.as_str(),
+        "jxr" | "wdp" | "hdp" | "svg" | "icns" | "ico" | "cur" | "ktx2" | "dxt5lz4"
+    ) {
+        crate::ensure_platform_image_decoders();
+        let staged = tempfile::Builder::new()
+            .prefix(".ffcraft-stage-")
+            .suffix(".png")
+            .tempfile_in(parent)
+            .map_err(|e| e.to_string())?
+            .into_temp_path();
+        let stage_opts = crate::libff::RasterImageOptions {
+            format: crate::libff::RasterFormat::Png,
+            png_level: 1,
+            overwrite: true,
+            ..Default::default()
+        };
+        engine
+            .convert_raster_image(&plan.request.input, &staged, stage_opts)
+            .map_err(|e| e.to_string())?
+            .wait_with(|| cancel.is_cancelled(), |_| {})
+            .map_err(|e| e.to_string())?;
+        Some(staged)
+    } else {
+        None
+    };
+    let effective_input: &Path = _staged_png
+        .as_deref()
+        .unwrap_or(plan.request.input.as_path());
     let temporary = tempfile::Builder::new()
         .prefix(".ffcraft-")
         .suffix(&format!(".{}", plan.request.settings.format.extension()))
@@ -676,7 +718,7 @@ fn process_one_native(
         cancel.check()?;
         let options = native_options(settings, &info)?;
         engine
-            .transcode(&plan.request.input, path, options)
+            .transcode(effective_input, path, options)
             .map_err(|e| e.to_string())?
             .wait_with(
                 || cancel.is_cancelled(),
@@ -803,6 +845,7 @@ pub fn native_options(
             crate::Format::Png => crate::libff::OutputFormat::Png,
             crate::Format::Webp => crate::libff::OutputFormat::Webp,
             crate::Format::Avif
+            | crate::Format::Jxr
             | crate::Format::Ico
             | crate::Format::Icns
             | crate::Format::Bmp

@@ -685,7 +685,10 @@ fn actual_processing_rescan_and_explicit_result_import(cx: &mut TestAppContext) 
     cx.update(|cx| {
         let this = view.read(cx);
         assert_eq!(this.rows.len(), 1);
-        assert_eq!(this.rows[0].input, input.canonicalize().unwrap());
+        assert_eq!(
+            this.rows[0].input,
+            core::canonicalize_clean(&input).unwrap()
+        );
         assert!(this.rows[0].folder.is_some());
         assert!(
             this.skipped >= 1,
@@ -704,7 +707,10 @@ fn actual_processing_rescan_and_explicit_result_import(cx: &mut TestAppContext) 
         cx.update(|cx| {
             let this = view.read(cx);
             assert_eq!(this.rows.len(), 1);
-            assert_eq!(this.rows[0].input, output.canonicalize().unwrap());
+            assert_eq!(
+                this.rows[0].input,
+                core::canonicalize_clean(&output).unwrap()
+            );
             assert!(this.rows[0].folder.is_none());
         });
     }
@@ -1917,6 +1923,244 @@ fn ai_groups_and_settings_sync_work_in_workspace(cx: &mut TestAppContext) {
             assert_eq!(this.current().goal, Goal::Quality(21));
             assert_eq!(this.current().max_height, 1080);
             assert_eq!(this.current().fps, 60);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn trim_handle_drag_does_not_move_playhead_timestamp(cx: &mut TestAppContext) {
+    let (handle, view) = cx.update(|app| {
+        gpui_kit::init(app);
+        gpui_kit::open_window(WindowOptions::default(), app, |w, cx| {
+            cx.new(|cx| TrialWorkspace::new(w, cx))
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, window, app| {
+        view.update(app, |this, cx| {
+            this.preview.duration = 20.0;
+            this.preview.timestamp = 6.0;
+            this.preview.timeline_bounds[0].set(gpui_kit::Bounds::new(
+                gpui_kit::point(gpui_kit::px(100.), gpui_kit::px(0.)),
+                gpui_kit::size(gpui_kit::px(200.), gpui_kit::px(36.)),
+            ));
+
+            // Dragging TrimStart to 25% (x = 150 -> 5.0s) must keep playhead at 6.0s.
+            this.update_timeline_from_pointer(
+                gpui_kit::px(150.),
+                super::preview::ScrubTarget::TrimStart,
+                window,
+                cx,
+            );
+            assert!((this.current().trim_start - 5.0).abs() < 0.05);
+            assert!((this.preview.timestamp - 6.0).abs() < 0.01);
+
+            // Dragging TrimEnd to 75% (x = 250 -> 15.0s) must keep playhead at 6.0s.
+            this.update_timeline_from_pointer(
+                gpui_kit::px(250.),
+                super::preview::ScrubTarget::TrimEnd,
+                window,
+                cx,
+            );
+            assert!((this.current().trim_end.unwrap_or(0.0) - 15.0).abs() < 0.05);
+            assert!((this.preview.timestamp - 6.0).abs() < 0.01);
+
+            // Dragging Playhead explicitly to 50% (x = 200 -> 10.0s) lands with 0.0px offset.
+            this.update_timeline_from_pointer(
+                gpui_kit::px(200.),
+                super::preview::ScrubTarget::Playhead,
+                window,
+                cx,
+            );
+            assert!((this.preview.timestamp - 10.0).abs() < 0.05);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_and_info_sheets_render_selectable_text_cleanly(cx: &mut TestAppContext) {
+    let (handle, view) = cx.update(|app| {
+        gpui_kit::init(app);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1280.), px(800.)),
+                })),
+                ..Default::default()
+            },
+            app,
+            |w, cx| cx.new(|cx| TrialWorkspace::new(w, cx)),
+        )
+        .unwrap()
+    });
+    cx.update_window(handle, |_, window, app| {
+        view.update(app, |this, cx| {
+            this.open_mcp_settings(window, cx);
+            assert!(this.sheet.as_ref().is_some_and(|s| s.is_settings()));
+        });
+        let _ = window.draw(app);
+        view.update(app, |this, cx| {
+            this.show_hardware_sheet(window, cx);
+        });
+        let _ = window.draw(app);
+        view.update(app, |this, cx| {
+            this.show_diagnostics_sheet(window, cx);
+        });
+        let _ = window.draw(app);
+        view.update(app, |this, cx| {
+            this.dismiss_sheet(cx);
+        });
+        let _ = window.draw(app);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn selectable_text_mouse_drag_selects_in_settings_dialog_and_main_workspace(
+    cx: &mut TestAppContext,
+) {
+    let (handle, _view) = cx.update(|app| {
+        gpui_kit::init(app);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1280.), px(800.)),
+                })),
+                ..Default::default()
+            },
+            app,
+            |w, cx| cx.new(|cx| TrialWorkspace::new(w, cx)),
+        )
+        .unwrap()
+    });
+
+    // 1. Open Settings -> Appearance tab (rendered inside Dialog / deferred layer)
+    cx.update_window(handle, |_, window, app| {
+        window.render_frame(app);
+        window.click("trial-settings", app);
+        window.render_frame(app);
+        let hint_bounds = super::view::test_selectable_bounds("settings-font-label-hint")
+            .expect("settings-font-label-hint should be painted inside General Settings");
+
+        let drag_y = hint_bounds.top() + px(8.);
+        let start_pt = gpui_kit::point(hint_bounds.left() + px(2.), drag_y);
+        let end_pt = gpui_kit::point(hint_bounds.right() - px(2.), drag_y);
+
+        window.drag(start_pt, end_pt, app);
+        window.render_frame(app);
+        let selected = gpui_kit::base::TextSelection::selected_text(window, app);
+        assert!(
+            !selected.trim().is_empty(),
+            "expected mouse drag on Settings text to select text, got empty (hint_bounds={hint_bounds:?})"
+        );
+        // Second frame must retain selection (proving deferred Dialog does not sweep/clear it)
+        window.render_frame(app);
+        let retained = gpui_kit::base::TextSelection::selected_text(window, app);
+        assert_eq!(
+            retained, selected,
+            "selection inside Settings Dialog must persist across frames"
+        );
+
+        // 2. Dismiss Settings and verify drag selection inside the main workspace too.
+        window.click("workspace-sheet-close", app);
+        super::view::test_clear_selectable_bounds();
+        window.render_frame(app);
+        let (ws_id, ws_bounds) = super::view::test_any_selectable_bounds()
+            .expect("main workspace should paint at least one selectable_text hint");
+        let ws_y = ws_bounds.top() + px(8.);
+        window.drag(
+            gpui_kit::point(ws_bounds.left() + px(2.), ws_y),
+            gpui_kit::point(ws_bounds.right() - px(2.), ws_y),
+            app,
+        );
+        window.render_frame(app);
+        let ws_selected = gpui_kit::base::TextSelection::selected_text(window, app);
+        assert!(
+            !ws_selected.trim().is_empty(),
+            "expected mouse drag on main workspace hint `{ws_id}` to select text (bounds={ws_bounds:?})"
+        );
+        window.render_frame(app);
+        assert_eq!(
+            gpui_kit::base::TextSelection::selected_text(window, app),
+            ws_selected,
+            "main workspace selection must persist across frames"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn dropping_cross_type_files_auto_switches_mode_and_reports_unsupported(cx: &mut TestAppContext) {
+    let (handle, view) = cx.update(|app| {
+        gpui_kit::init(app);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1280.), px(800.)),
+                })),
+                ..Default::default()
+            },
+            app,
+            |w, cx| cx.new(|cx| TrialWorkspace::new(w, cx)),
+        )
+        .unwrap()
+    });
+    cx.update_window(handle, |_, window, app| {
+        view.update(app, |this, cx| {
+            assert_eq!(this.mode, Mode::Media);
+            // Dropping an unsupported file should show a clear notice, not stay silent.
+            this.begin_import(vec![PathBuf::from("notes.txt")], window, cx);
+            assert_eq!(this.mode, Mode::Media);
+            assert!(
+                !this.notice.text(false).is_empty(),
+                "unsupported drop must surface a user-visible notice"
+            );
+
+            // Dropping a .jxr image while in Media mode must auto-switch to Mode::Image.
+            this.begin_import(vec![PathBuf::from("photo.jxr")], window, cx);
+            assert_eq!(this.mode, Mode::Image);
+            assert!(this.notice.text(false).contains("图片处理"));
+            this.cancel_workers();
+            this.operation = None;
+            this.pending_drops = None;
+
+            // Dropping a .pdf while in Image mode must auto-switch to Mode::Pdf.
+            this.begin_import(vec![PathBuf::from("slides.pdf")], window, cx);
+            assert_eq!(this.mode, Mode::Pdf);
+            assert!(this.notice.text(false).contains("PDF"));
+            this.cancel_workers();
+            this.operation = None;
+            this.pending_drops = None;
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn image_target_size_unit_toggle_converts_between_kb_and_mb(cx: &mut TestAppContext) {
+    let (handle, view) = cx.update(|app| {
+        gpui_kit::init(app);
+        gpui_kit::open_window(WindowOptions::default(), app, |w, cx| {
+            cx.new(|cx| TrialWorkspace::new(w, cx))
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, window, app| {
+        view.update(app, |this, cx| {
+            this.change_mode(Mode::Image, window, cx);
+            this.image_target_unit = ImageSizeUnit::Mb;
+            this.set_field(IMAGE_TARGET, "1.5".into(), window, cx);
+            this.apply_editor(cx);
+            assert!((this.current().image_target_kib - 1536.0).abs() < 0.01);
+
+            this.image_target_unit = ImageSizeUnit::Kb;
+            this.load_editor(window, cx);
+            assert_eq!(this.value(IMAGE_TARGET, cx), "1536");
         });
     })
     .unwrap();
